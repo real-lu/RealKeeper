@@ -7,8 +7,8 @@
       </div>
       <div class="flex gap-2 items-center">
         <StoreSelector @change="onStoreChange" />
-        <select class="bg-canvas border border-hairline rounded-lg px-3 py-2 text-sm text-ink outline-none">
-          <option>2026年5月</option><option>2026年4月</option><option>2026年3月</option>
+        <select v-model="selectedMonth" @change="onMonthChange" class="bg-canvas border border-hairline rounded-lg px-3 py-2 text-sm text-ink outline-none">
+          <option v-for="m in monthOptions" :key="m.value" :value="m.value">{{ m.label }}</option>
         </select>
         <button @click="exportReport"
           class="bg-primary text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-primary-active transition-colors">
@@ -111,6 +111,28 @@ const financeData = ref(null)
 const transactions = ref([])
 const currentStoreId = ref(null)
 
+// 最近 6 个月（含当前月），默认选中当前月
+function buildMonthOptions() {
+  const opts = []
+  const now = new Date()
+  for (let i = 0; i < 6; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
+    const value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+    opts.push({ value, label: `${d.getFullYear()}年${d.getMonth() + 1}月` })
+  }
+  return opts
+}
+const monthOptions = ref(buildMonthOptions())
+const selectedMonth = ref(monthOptions.value[0]?.value || '')
+
+function monthRange(value) {
+  const [y, m] = value.split('-').map(Number)
+  const start = new Date(y, m - 1, 1)
+  const end = new Date(y, m, 0)
+  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  return { start_date: fmt(start), end_date: fmt(end) }
+}
+
 function onStoreChange(storeId) {
   currentStoreId.value = storeId
   fetchFinance()
@@ -118,10 +140,16 @@ function onStoreChange(storeId) {
   renderChart()
 }
 
+function onMonthChange() {
+  fetchFinance()
+}
+
 async function fetchFinance() {
   try {
-    const qs = currentStoreId.value ? `?store_id=${currentStoreId.value}` : ''
-    const res = await request(`/api/finance/overview${qs}`)
+    const { start_date, end_date } = monthRange(selectedMonth.value)
+    const params = new URLSearchParams({ start_date, end_date })
+    if (currentStoreId.value) params.set('store_id', String(currentStoreId.value))
+    const res = await request(`/api/finance/overview?${params.toString()}`)
     financeData.value = res.data
   } catch { /* API failed, keep existing data */ }
 }

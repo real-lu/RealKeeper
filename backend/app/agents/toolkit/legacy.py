@@ -729,6 +729,15 @@ def rank_stores(
         db.close()
 
 
+ANOMALY_TYPE_LABELS = {
+    "revenue_drop": "营收下滑",
+    "margin_drop": "毛利率下滑",
+    "refund_spike": "退单率飙升",
+    "delivery_ratio_drop": "外卖占比下降",
+}
+SEVERITY_LABELS = {"high": "高", "medium": "中", "low": "低"}
+
+
 def create_anomaly_tasks(store_id: int | None = None, days: int = 7) -> dict:
     """Detect anomalies and create Task records for them."""
     anomaly_result = detect_business_anomalies(store_id=store_id, days=days)
@@ -740,8 +749,10 @@ def create_anomaly_tasks(store_id: int | None = None, days: int = 7) -> dict:
     created = []
     try:
         for a in anomalies:
+            severity_label = SEVERITY_LABELS.get(a.get("severity", "medium"), a.get("severity", "中"))
+            type_label = ANOMALY_TYPE_LABELS.get(a.get("type", ""), a.get("type", "异常"))
             task = Task(
-                title=f"[{a.get('severity', 'medium').upper()}] {a.get('store_name', '门店')}: {a.get('type', '异常')}",
+                title=f"[{severity_label}] {a.get('store_name', '门店')}: {type_label}",
                 description=a.get("evidence", ""),
                 task_type="system",
                 urgency=a.get("severity", "medium"),

@@ -14,6 +14,10 @@ from app.models.models import (
     ExternalFactor,
     KnowledgeDocument,
     AgentMemory,
+    AgentTrace,
+    AgentApproval,
+    Task,
+    Staff,
 )
 
 STORES = [
@@ -112,7 +116,7 @@ def init_mock_data(reset: bool = False):
     db = SessionLocal()
 
     if reset:
-        for model in [AgentMemory, CampaignResult, MarketingCampaign, KnowledgeDocument, ExternalFactor, SkuPerformance, BusinessMetricsDaily, Store]:
+        for model in [AgentMemory, CampaignResult, MarketingCampaign, KnowledgeDocument, AgentTrace, AgentApproval, Task, Staff, ExternalFactor, SkuPerformance, BusinessMetricsDaily, Store]:
             db.query(model).delete()
         db.commit()
 
@@ -187,7 +191,10 @@ def init_mock_data(reset: bool = False):
 
             avg_ticket = revenue / max(orders, 1)
             commission = revenue * delivery_ratio * 0.15
-            net_profit = revenue * gross_margin - commission
+            # 餐饮损益：毛利(扣除食材~35%)再减人工22%/房租12%/杂项8%固定成本与平台抽佣，
+            # 净利率落在 10%-20% 区间，与财务中心"总支出"口径保持自洽。
+            fixed_cost_ratio = 0.22 + 0.12 + 0.08
+            net_profit = revenue * gross_margin - revenue * fixed_cost_ratio - commission
             new_customers = int(orders * random.uniform(0.22, 0.36))
 
             db.add(BusinessMetricsDaily(
@@ -231,6 +238,7 @@ def init_mock_data(reset: bool = False):
                     date=day,
                     sku_name=sku_name,
                     category=category,
+                    price=price,
                     sales_count=sales,
                     sales_volume=sales,
                     revenue=sku_revenue,
@@ -252,6 +260,12 @@ def init_mock_data(reset: bool = False):
         CampaignResult(campaign_id=campaigns[1].id, store_id=2, revenue_lift=14600, order_lift=168, roi=7.1, summary="短信召回带来早餐时段回流，但雨天配送体验仍需优化。"),
         CampaignResult(campaign_id=campaigns[2].id, store_id=4, revenue_lift=38600, order_lift=420, roi=16.5, summary="节假日套餐提升客流转化，但毛利因临时补货成本下降。"),
     ])
+
+    for idx, store in enumerate(store_objs):
+        manager = store.manager_name or f"店长{idx + 1}"
+        db.add(Staff(store_id=store.id, name=manager, role="manager", phone=f"138{idx:08d}1", status="active", salary=9000, hire_date=today - datetime.timedelta(days=300 + idx * 30)))
+        db.add(Staff(store_id=store.id, name=f"{store.area}咖啡师小{idx + 1}", role="barista", phone=f"139{idx:08d}2", status="active", salary=7000, hire_date=today - datetime.timedelta(days=180 + idx * 15)))
+        db.add(Staff(store_id=store.id, name=f"{store.area}店员小{idx + 1}", role="cashier", phone=f"137{idx:08d}3", status="active", salary=6000, hire_date=today - datetime.timedelta(days=90 + idx * 10)))
 
     for title, dtype, source, tags, content in SOP_DOCS:
         db.add(KnowledgeDocument(title=title, doc_type=dtype, source=source, category=dtype, content=content, tags=tags))

@@ -51,12 +51,17 @@ def finance_overview(
     prev_profit = prev.profit or 0
     cur_commission = cur.commission or 0
 
-    # Estimate cost breakdown from revenue
-    food_cost = cur_rev * 0.35
-    labor_cost = cur_rev * 0.22
-    rent_cost = cur_rev * 0.12
-    other_cost = cur_rev * 0.08
-    total_expense = food_cost + labor_cost + rent_cost + cur_commission + other_cost
+    # Cost breakdown consistent with the seed generator. Derived from net_profit
+    # so total_revenue - total_expense == net_profit exactly:
+    #   net_profit = revenue * margin - revenue * 0.42 - commission
+    #   => expense = revenue - net_profit
+    #     = food (revenue * (1 - margin)) + fixed 0.42 * revenue + commission
+    food_cost = cur_rev - cur_profit - cur_rev * 0.42 - cur_commission
+    fixed_cost = cur_rev * 0.42
+    labor_cost = fixed_cost * (0.22 / 0.42)
+    rent_cost = fixed_cost * (0.12 / 0.42)
+    other_cost = fixed_cost * (0.08 / 0.42)
+    total_expense = food_cost + fixed_cost + cur_commission
 
     def growth(cur_v, prev_v):
         return round((cur_v - prev_v) / prev_v * 100, 1) if prev_v else 0

@@ -262,7 +262,7 @@ const translations = {
     launchDemo: '启动演示',
     viewGithub: '查看 GitHub',
     heroMetrics: [
-      { value: '7', label: 'LangGraph 节点' },
+      { value: '11', label: 'LangGraph 节点' },
       { value: '4', label: '门店演示网络' },
       { value: 'SSE', label: '流式智能体追踪' },
     ],
@@ -298,7 +298,7 @@ const translations = {
       { ...baseModules[1], kicker: '智能副驾', name: 'AI Analysis', desc: '提问经营问题并观察每个智能体步骤。' },
       { ...baseModules[2], kicker: '增长', name: 'Marketing', desc: '从审批后的策略生成并管理营销活动。' },
       { ...baseModules[3], kicker: '商品', name: 'Products', desc: '追踪 SKU 销售、毛利、缺货和退款风险。' },
-      { ...baseModules[4], kicker: '网络', name: 'Stores', desc: '跨市场比较门店表现。' },
+      { ...baseModules[4], kicker: '门店', name: 'Stores', desc: '跨市场比较门店表现。' },
       { ...baseModules[5], kicker: '财务', name: 'Finance', desc: '监控收入、利润、成本和 ROI。' },
     ],
   },
@@ -313,7 +313,7 @@ const translations = {
     launchDemo: 'Launch demo',
     viewGithub: 'View GitHub',
     heroMetrics: [
-      { value: '7', label: 'LangGraph nodes' },
+      { value: '11', label: 'LangGraph nodes' },
       { value: '4', label: 'store demo network' },
       { value: 'SSE', label: 'streaming trace replay' },
     ],

@@ -60,6 +60,14 @@
             <button type="submit" :disabled="loading" class="h-13 w-full rounded-2xl bg-primary text-sm font-black text-white transition hover:bg-primary-active disabled:cursor-not-allowed disabled:opacity-50">
               {{ loading ? copy.loading : copy.submit }}
             </button>
+
+            <button type="button" @click="fillDemo" class="flex w-full items-center justify-between rounded-2xl border border-dashed border-hairline bg-white/62 px-4 py-3 text-left transition hover:border-primary/40">
+              <span>
+                <span class="block text-xs font-black text-ink">{{ copy.demoTitle }}</span>
+                <span class="mt-0.5 block text-[11px] text-muted">real@realkeeper.dev / Demo123456!</span>
+              </span>
+              <span class="shrink-0 rounded-full bg-ink px-3 py-1 text-[11px] font-bold text-white">{{ copy.demoFill }}</span>
+            </button>
           </form>
 
           <div class="mt-6 rounded-2xl border border-white/70 bg-white/44 p-4">
@@ -102,7 +110,7 @@ const copy = computed(() => translations[language.value])
 const benefits = computed(() => copy.value.benefits)
 
 const readiness = [
-  { value: '7', label: 'nodes' },
+  { value: '11', label: 'nodes' },
   { value: 'SSE', label: 'stream' },
   { value: 'RAG', label: 'ready' },
 ]
@@ -115,7 +123,7 @@ const translations = {
     title: '欢迎回来',
     subtitle: '登录并继续你的本地运营会话。',
     email: '邮箱',
-    emailPlaceholder: 'operator@example.com',
+    emailPlaceholder: 'real@realkeeper.dev',
     password: '密码',
     passwordPlaceholder: '输入密码',
     submit: '登录',
@@ -126,6 +134,8 @@ const translations = {
     createOne: '立即创建',
     emailRequired: '请输入邮箱。',
     passwordRequired: '请输入密码。',
+    demoTitle: '演示账号（点击一键填入）',
+    demoFill: '填入',
     benefits: [
       { kicker: 'Trace', title: '可回放运行', body: '每个智能体步骤都可见、可保存、可复盘。' },
       { kicker: 'RAG', title: '有依据的建议', body: '策略引用经营知识库，而不是泛泛回答。' },
@@ -139,7 +149,7 @@ const translations = {
     title: 'Welcome back',
     subtitle: 'Sign in to continue your local operator session.',
     email: 'Email',
-    emailPlaceholder: 'operator@example.com',
+    emailPlaceholder: 'real@realkeeper.dev',
     password: 'Password',
     passwordPlaceholder: 'Enter your password',
     submit: 'Sign in',
@@ -150,6 +160,8 @@ const translations = {
     createOne: 'Create one',
     emailRequired: 'Email is required.',
     passwordRequired: 'Password is required.',
+    demoTitle: 'Demo account (one-click fill)',
+    demoFill: 'Fill',
     benefits: [
       { kicker: 'Trace', title: 'Replay runs', body: 'Every agent step is visible, stored, and reviewable.' },
       { kicker: 'RAG', title: 'Grounded advice', body: 'Strategies cite playbooks instead of generic guesses.' },
@@ -174,10 +186,17 @@ async function handleLogin() {
     await auth.login(form.email, form.password)
     router.push('/app/dashboard')
   } catch (event) {
-    error.value = event.message
+    // 后端错误信息是英文，中文界面下映射为中文提示
+    const zhErrors = { 'Invalid email or password.': '邮箱或密码不正确。', 'Not signed in.': '请先登录。' }
+    error.value = language.value === 'zh' ? (zhErrors[event.message] || event.message) : event.message
   } finally {
     loading.value = false
   }
+}
+
+function fillDemo() {
+  form.email = 'real@realkeeper.dev'
+  form.password = 'Demo123456!'
 }
 </script>
 
