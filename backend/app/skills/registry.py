@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
 from app.skills.schema import SkillSchema
 
 logger = logging.getLogger(__name__)
+
+# Metric-analysis questions belong to the generic pipeline even when they
+# contain a skill trigger word: "退单率为什么高" is an analytics question,
+# not a review-reply request, even though both contain "退单".
+_ANALYSIS_INTENT_RE = re.compile(
+    r"为什么|什么原因|原因|归因|分析|趋势|对比|排名|环比|同比|率"
+)
 
 
 class SkillRegistry:
@@ -48,8 +56,15 @@ class SkillRegistry:
         Returns the first skill whose intent_triggers have a keyword match
         in the query. Falls back to None if no skill matches — the caller
         should then route to the generic agent pipeline.
+
+        Queries with a metric-analysis marker (为什么/趋势/对比/排名/率 …)
+        never enter a skill fast path: those go to the data-analyst pipeline
+        so the answer is backed by real numbers instead of a reply template.
         """
         q = query.lower()
+        if _ANALYSIS_INTENT_RE.search(q):
+            logger.info("Skill skipped: metric-analysis intent in query=%r", query[:80])
+            return None
         for skill in cls._skills.values():
             for trigger in skill.intent_triggers:
                 if trigger.lower() in q:

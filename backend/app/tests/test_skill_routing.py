@@ -35,6 +35,16 @@ def _base_state(query: str):
     }
 
 
+def _review_reply_skill() -> SkillSchema:
+    return SkillSchema(
+        name="review_reply",
+        description="Handle complaints",
+        intent_triggers=["差评", "投诉", "退单", "退款"],
+        required_tools=["retrieve_sop_knowledge"],
+        knowledge_sources=["realkeeper_skill_review_reply"],
+    )
+
+
 def test_skill_routing_overrides_llm_intent():
     """When a Skill matches, intent should be 'skill:<name>'."""
     skill = SkillSchema(
@@ -57,3 +67,26 @@ def test_no_skill_match_falls_through():
     result = intent_router_node(_base_state("今天天气怎么样"))
     assert not (result.get("intent") or "").startswith("skill:")
     assert result.get("active_skill") is None
+
+
+def test_metric_analysis_question_skips_skill_fast_path():
+    """Regression: "退单率为什么高" is an analytics question — it must go to
+    the generic pipeline, not the review_reply template, even though it
+    contains the skill trigger word 退单."""
+    SkillRegistry.register(_review_reply_skill())
+    for query in [
+        "深圳南山店最近为什么退单率高？给出整改建议",
+        "对比各门店退款率并给出排名",
+        "分析一下本月投诉趋势",
+    ]:
+        result = intent_router_node(_base_state(query))
+        assert not (result.get("intent") or "").startswith("skill:"), query
+        assert result.get("active_skill") is None, query
+
+
+def test_reply_request_without_analysis_marker_still_matches_skill():
+    """Plain reply/handling requests keep the skill fast path."""
+    SkillRegistry.register(_review_reply_skill())
+    result = intent_router_node(_base_state("帮我回复这条退单差评"))
+    assert result["intent"] == "skill:review_reply"
+    assert result["active_skill"] == "review_reply"
