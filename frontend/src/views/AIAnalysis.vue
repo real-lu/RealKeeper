@@ -98,7 +98,16 @@
                 <div v-else class="markdown-body text-sm leading-6 text-body" v-html="renderMarkdown(section.content)"></div>
                 <div v-if="section.references?.length" class="mt-3 grid gap-2 md:grid-cols-2">
                   <div v-for="ref in section.references" :key="ref.source" class="rounded-md border border-hairline bg-white p-3">
-                    <div class="text-xs font-black text-ink">{{ ref.title }}</div>
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="text-xs font-black text-ink">{{ ref.title }}</div>
+                      <span
+                        v-if="ref.reranked"
+                        class="shrink-0 rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-500"
+                        :title="rerankBadgeTitle(ref)"
+                      >
+                        RRF+Rerank {{ formatRerankScore(ref.rerank_score) }}
+                      </span>
+                    </div>
                     <div class="mt-1 text-[11px] text-muted">{{ ref.source }}</div>
                     <div v-if="ref.snippet" class="mt-2 text-xs leading-5 text-body">{{ ref.snippet }}</div>
                   </div>
@@ -338,6 +347,16 @@ function thinkingSteps(msg) {
 }
 function finalSections(msg) {
   return (msg.sections || []).filter(s => s.type === 'final_answer' || s.type === 'error')
+}
+
+function formatRerankScore(score) {
+  return typeof score === 'number' ? score.toFixed(2) : '--'
+}
+
+function rerankBadgeTitle(ref) {
+  const channels = Array.isArray(ref.channels) && ref.channels.length ? ref.channels.join(' + ') : 'dual-channel'
+  const score = typeof ref.rerank_score === 'number' ? ref.rerank_score.toFixed(4) : 'n/a'
+  return `Recall: ${channels} -> RRF fusion -> CrossEncoder rerank (score ${score})`
 }
 
 function copyText(text) {

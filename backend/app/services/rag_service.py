@@ -96,8 +96,11 @@ def ingest_documents() -> dict:
 
     try:
         import chromadb
+        from chromadb.config import Settings as ChromaSettings
 
-        client = chromadb.PersistentClient(path=settings.chroma_dir)
+        client = chromadb.PersistentClient(
+            path=settings.chroma_dir, settings=ChromaSettings(anonymized_telemetry=False)
+        )
         collection = client.get_or_create_collection(
             _COLLECTION_NAME, embedding_function=_get_ef()
         )
@@ -168,9 +171,12 @@ def _vector_query(query: str, top_k: int, collection: str) -> list[dict]:
     """Vector-channel recall via ChromaDB; raises on failure (caller degrades)."""
 
     import chromadb
+    from chromadb.config import Settings as ChromaSettings
 
     settings = get_settings()
-    client = chromadb.PersistentClient(path=settings.chroma_dir)
+    client = chromadb.PersistentClient(
+        path=settings.chroma_dir, settings=ChromaSettings(anonymized_telemetry=False)
+    )
     coll = client.get_or_create_collection(collection, embedding_function=_get_ef())
     if coll.count() == 0:
         if collection in ("realkeeper_knowledge", _COLLECTION_NAME):

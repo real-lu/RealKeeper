@@ -352,6 +352,10 @@ def rag_strategist_node(state: AgentState) -> dict:
             "snippet": doc.get("snippet", "")[:220],
             "score": doc.get("score"),
             "type": "sop",
+            # Rerank metadata for the frontend evidence badge (RRF + CrossEncoder).
+            "reranked": doc.get("reranked"),
+            "rerank_score": doc.get("rerank_score"),
+            "channels": doc.get("channels") or [],
         }
         for doc in sop_docs
     ]

@@ -1,5 +1,7 @@
 # RealKeeper
 
+[![CI](https://github.com/real-lu/RealKeeper/actions/workflows/ci.yml/badge.svg)](https://github.com/real-lu/RealKeeper/actions/workflows/ci.yml)
+
 面向连锁门店经营分析的 AI Agent 平台。基于 LangGraph 工作流与 ReAct Agent 双模式智能体引擎，融合 RAG 知识检索、Skill 插件体系、MCP 协议接入和 HITL 人工审批，实现从数据查询到策略生成的完整闭环。
 
 ![RealKeeper Dashboard](assets/readme/01-dashboard-overview.png)
@@ -250,6 +252,13 @@ node scripts/lint.mjs         # 代码规范检查
 ## 迭代记录
 
 优化过程实录（问题 → 方案 → 验证数据 → 踩坑）：[docs/OPTIMIZATION_LOG.md](docs/OPTIMIZATION_LOG.md)。包含检索层升级（RRF 融合 + CrossEncoder 重排，Recall@1 50%→90%）的完整评测过程，以及 reasoning 模型配额、Skill 路由误伤、依赖兼容性等问题的修复实录。
+
+检索 A/B 评测可一键复现（本地，需 `RAG_VECTOR_ENABLED=true`，首次运行会下载重排模型）：
+
+```bash
+cd backend
+python -m app.tests.eval_rag_ab
+```
 
 ---
 

@@ -28,6 +28,10 @@ if not logging.getLogger().handlers:
 
 logger = logging.getLogger(__name__)
 
+# chromadb 0.5.5 的 posthog capture 与新版 posthog API 不兼容，遥测发送必然失败，
+# 属无害噪音：关掉匿名遥测并静音对应 logger，避免每次向量查询刷 3 条 ERROR。
+logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICAL)
+
 app = FastAPI(
     default_response_class=UTF8JSONResponse,
     title=settings.app_name,
