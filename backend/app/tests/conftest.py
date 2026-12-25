@@ -9,3 +9,4 @@ fallback already covers the assertions tests make. Set
 import os
 
 os.environ.setdefault("RAG_VECTOR_ENABLED", "false")
+os.environ.setdefault("RAG_RERANK_ENABLED", "false")

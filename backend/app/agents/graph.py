@@ -1,4 +1,4 @@
-﻿"""LangGraph multi-agent workflow with RAG, HITL, SSE and trace persistence."""
+"""LangGraph multi-agent workflow with RAG, HITL, SSE and trace persistence."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import logging
 import asyncio
 import datetime
 import json
+import re
 import os
 import queue as thread_queue
 import threading
@@ -368,12 +369,13 @@ def rag_strategist_node(state: AgentState) -> dict:
 
     fallback = "\u672a\u627e\u5230\u76f8\u5173\u4ee3\u7801\uff0c\u8bf7\u68c0\u67e5\u6587\u4ef6\u662f\u5426\u5df2\u4e0a\u4f20\n" if use_code_rag and not code_results else "Generated an answer from retrieved context."
     strategy = llm_chat(
-        "You are RealKeeper's full-stack development assistant and business strategy advisor. Use CODE_CONTEXT and SOP_CONTEXT when provided. "
-        "Ground the answer in the retrieved context. For code questions, cite file names and line ranges. If context is missing, say so clearly.",
-        f"User question: {query}\nDiagnosis: {state.get('data_analysis', '')}\n\n{retrieved_context}\n\nAnswer using the context above.",
+        "你是 RealKeeper 的经营策略顾问。基于诊断结果和已检索到的上下文（代码上下文或 SOP 知识）回答。"
+        "要求：直接给结论，代码问题引用文件名和行号，经营问题给 3-5 条可执行策略要点，"
+        "总长不超过 200 字，不要输出思考过程和解释性废话。",
+        f"用户问题: {query}\n诊断结果: {state.get('data_analysis', '')}\n\n{retrieved_context}\n\n请基于以上上下文回答。",
         fallback,
         temperature=0.3,
-        max_tokens=900,
+        max_tokens=700,
     )
     risk_result = evaluate_strategy_risk({"budget": 2000})
     return {
@@ -440,20 +442,93 @@ def copywriter_node(state: AgentState) -> dict:
 
     strategy_payload = {"name": "AI 经营改善活动", "target": "提升订单并控制毛利风险", "budget": 2000, "store_id": state.get("store_id") or 1}
     copy_payload = generate_campaign_copy(strategy_payload, tone="friendly").get("data", {})
-    fallback = json.dumps(copy_payload, ensure_ascii=False, indent=2)
-    copy = llm_chat(
-        "你是门店营销文案专家，根据策略生成短信、小程序 Push、公众号、外卖平台标题、员工话术，输出 JSON。",
-        f"策略:\n{state['strategy']}\n\n问题: {state['query']}",
-        fallback,
-        temperature=0.6,
-        max_tokens=800,
-    )
+    if copy_payload.get("generation_mode") == "llm":
+        # generate_campaign_copy already produced LLM-quality copy; skip the
+        # redundant second LLM call (it only re-phrased the same JSON and its
+        # timeout used to append a misleading degradation notice).
+        copy = json.dumps(copy_payload, ensure_ascii=False, indent=2)
+    else:
+        fallback = json.dumps(copy_payload, ensure_ascii=False, indent=2)
+        copy = llm_chat(
+            "你是门店营销文案专家，根据策略生成短信、小程序 Push、公众号、外卖平台标题、员工话术，输出 JSON。",
+            f"策略:\n{state['strategy']}\n\n问题: {state['query']}",
+            fallback,
+            temperature=0.6,
+            max_tokens=800,
+        )
     return {
         "campaign_copy": copy,
         "copy": copy,
         "current_node": "copywriter",
         "messages": _append_message(state, "copywriter", copy),
     }
+
+
+def _format_risk_assessment(risk: dict) -> str:
+    """Render risk assessment dict as readable Markdown instead of raw JSON."""
+
+    if not isinstance(risk, dict) or not risk:
+        return "暂无风险评估数据"
+    level_map = {"high": "🔴 高", "medium": "🟡 中", "low": "🟢 低"}
+    level = risk.get("risk_level", "unknown")
+    lines = [f"- **风险等级**：{level_map.get(level, level)}"]
+    approval = risk.get("requires_approval")
+    lines.append(f"- **是否需要审批**：{'是' if approval else '否'}")
+    reasons = risk.get("reasons") or []
+    if reasons:
+        lines.append(f"- **判定原因**：{'；'.join(str(r) for r in reasons)}")
+    mode = risk.get("generation_mode")
+    if mode:
+        lines.append(f"- **评估方式**：{'LLM 评估' if mode == 'llm' else '规则引擎'}")
+    return "\n".join(lines)
+
+
+def _format_campaign_copy(copy: str) -> str:
+    """Render campaign copy JSON payload as readable Markdown; pass text through."""
+
+    if not isinstance(copy, str) or not copy.strip():
+        return copy or ""
+    text = copy.strip()
+    # Strip the appended degradation notice before parsing; re-append after rendering.
+    degradation = ""
+    marker = "[LLM \u964d\u7ea7\u63d0\u793a]"
+    if marker in text:
+        idx = text.index(marker)
+        degradation = "\n\n" + text[idx:].strip()
+        text = text[:idx].strip()
+    # Strip markdown code fences the LLM may add around JSON.
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
+        text = re.sub(r"\n?```$", "", text).strip()
+    data = None
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if match:
+            try:
+                data = json.loads(match.group(0))
+            except (json.JSONDecodeError, ValueError):
+                data = None
+    if not isinstance(data, dict):
+        return copy
+    labels = {
+        "sms": "短信",
+        "mini_program_push": "小程序 Push",
+        "wechat_article": "公众号推文",
+        "delivery_title": "外卖平台标题",
+        "staff_script": "员工话术",
+    }
+    lines = []
+    for key, label in labels.items():
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            lines.append(f"- **{label}**：{value.strip()}")
+    metadata_keys = {"tone", "generation_mode"}
+    for key, value in data.items():
+        if key not in labels and key not in metadata_keys and isinstance(value, str) and value.strip():
+            lines.append(f"- **{key}**：{value.strip()}")
+    return ("\n".join(lines) if lines else copy) + degradation
 
 
 def report_generator_node(state: AgentState) -> dict:
@@ -511,13 +586,13 @@ def report_generator_node(state: AgentState) -> dict:
         f"{ranking_block}"
         f"{tasks_block}"
         f"## \u7b56\u7565\u5efa\u8bae\n{state.get('strategy', '')}\n\n"
-        f"## \u98ce\u9669\u4e0e\u5ba1\u6279\n{json.dumps(state.get('risk_assessment', {}), ensure_ascii=False)}\n\n"
+        f"## \u98ce\u9669\u4e0e\u5ba1\u6279\n{_format_risk_assessment(state.get('risk_assessment') or {})}\n\n"
         f"## \u53ef\u6267\u884c\u4e0b\u4e00\u6b65\n"
         f"1. \u5ba1\u6279\u901a\u8fc7\u540e\uff0c\u7cfb\u7edf\u5c06\u81ea\u52a8\u521b\u5efa\u8425\u9500\u6d3b\u52a8\u8349\u7a3f\n"
         f"2. \u5c06\u7b56\u7565\u4efb\u52a1\u5206\u914d\u7ed9\u5bf9\u5e94\u95e8\u5e97\u5e97\u957f\n"
         f"3. \u6bcf24\u5c0f\u65f6\u590d\u76d8\u8ba2\u5355\u3001\u9000\u5355\u548c\u6bdb\u5229\u8868\u73b0\n"
         f"4. 3\u5929\u540e\u590d\u8bca\uff0c\u5bf9\u6bd4\u7b56\u7565\u6548\u679c\u6570\u636e\n\n"
-        f"## \u8425\u9500\u6587\u6848\n{state.get('campaign_copy', '')}\n"
+        f"## \u8425\u9500\u6587\u6848\n{_format_campaign_copy(state.get('campaign_copy', ''))}\n"
     )
 
     return {

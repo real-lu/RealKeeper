@@ -308,8 +308,8 @@ def list_traces(limit: int = Query(20, ge=1, le=100), db: Session = Depends(get_
                 "user_query": r.user_query,
                 "store_id": r.store_id,
                 "status": r.status,
-                "created_at": str(r.created_at),
-                "updated_at": str(r.updated_at),
+                "created_at": r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
+                "updated_at": r.updated_at.strftime("%Y-%m-%d %H:%M:%S") if r.updated_at else "",
                 "step_count": len(json.loads(r.steps_json or "[]")),
             }
             for r in rows
@@ -333,8 +333,8 @@ def get_trace(trace_id: str, db: Session = Depends(get_db)):
             "status": trace.status,
             "steps": json.loads(trace.steps_json or "[]"),
             "final_answer": trace.final_answer,
-            "created_at": str(trace.created_at),
-            "updated_at": str(trace.updated_at),
+            "created_at": trace.created_at.strftime("%Y-%m-%d %H:%M:%S") if trace.created_at else "",
+            "updated_at": trace.updated_at.strftime("%Y-%m-%d %H:%M:%S") if trace.updated_at else "",
         },
         "message": "ok",
     }

@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     chroma_dir: str = "./data/chroma"
     # Disable vector RAG (e.g. in tests/CI) to keep torch/chromadb out of the process
     rag_vector_enabled: bool = True
+    # Cross-encoder rerank on top of RRF-fused dual-channel recall.
+    # Disabled automatically in tests/CI (see conftest) to keep torch out of the process.
+    rag_rerank_enabled: bool = True
+    rag_rerank_model: str = "BAAI/bge-reranker-base"
+    rag_recall_per_channel: int = 8  # per-channel recall size before RRF fusion
     code_embedding_model: str = "paraphrase-multilingual-MiniLM-L12-v2"
     code_embedding_cache_dir: str = "./data/huggingface"
     jwt_secret: str = "change-me-in-production"
@@ -29,7 +34,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     text_encoding: str = "utf-8"
 
-    llm_timeout_seconds: int = 30
+    llm_timeout_seconds: int = 90
     llm_max_retries: int = 2
 
     # MCP: JSON list of server configs, e.g. [{"name":"filesystem","command":["npx","-y","..."]}]

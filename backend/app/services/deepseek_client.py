@@ -242,19 +242,37 @@ def chat(
             _check_budget()                                 # ① 预算门控
 
             client = get_client(api_key, base_url)
-            resp = client.chat.completions.create(
-                model=resolved,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user",   "content": user},
-                ],
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=Timeout(settings.llm_timeout_seconds),
-            )
+            effective_max = max_tokens
+            resp = None
+            # reasoning 模型会先消耗思考 token；配额过小时 content 为空，
+            # 自动扩大 max_tokens 重试，避免静默降级到 fallback。
+            for _ in range(3):
+                resp = client.chat.completions.create(
+                    model=resolved,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user",   "content": user},
+                    ],
+                    temperature=temperature,
+                    max_tokens=effective_max,
+                    timeout=Timeout(settings.llm_timeout_seconds),
+                )
 
-            if resp.usage:                                  # ② 记录真实用量
-                _record_real_usage(resp.usage.prompt_tokens, resp.usage.completion_tokens)
+                if resp.usage:                              # ② 记录真实用量
+                    _record_real_usage(resp.usage.prompt_tokens, resp.usage.completion_tokens)
+
+                message = resp.choices[0].message.content
+                if message or resp.choices[0].finish_reason != "length":
+                    break
+                grown = min(effective_max * 2, 4000)
+                if grown <= effective_max:
+                    break
+                logger.warning(
+                    "LLM 输出被截断（finish_reason=length 且 content 为空），"
+                    "扩大 max_tokens 重试: %d -> %d",
+                    effective_max, grown,
+                )
+                effective_max = grown
 
             return resp.choices[0].message.content or fallback
 

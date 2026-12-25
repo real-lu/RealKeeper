@@ -36,13 +36,31 @@ def collect_business_signals(store_id: int | None = None) -> dict:
     }
 
 
+def _format_anomalies(anomalies: list) -> str:
+    """Render anomaly records as a human-readable Markdown list (LLM fallback)."""
+
+    if not anomalies:
+        return "- 未发现明显异常信号"
+    severity_map = {"high": "高", "medium": "中", "low": "低"}
+    lines = []
+    for item in anomalies[:8]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("store_name") or item.get("sku_name") or item.get("type", "未知对象")
+        severity = severity_map.get(item.get("severity", ""), item.get("severity", ""))
+        evidence = item.get("evidence", "")
+        lines.append(f"- **{name}**（严重度：{severity}）：{evidence}")
+    return "\n".join(lines) if lines else "- 未发现明显异常信号"
+
+
 def summarize_business_signals(signals: dict) -> str:
     """Summarize collected BI signals with the configured LLM fallback behavior."""
 
-    anomaly_text = json.dumps(signals["anomaly_result"].get("data", []), ensure_ascii=False, indent=2)
+    anomalies = signals["anomaly_result"].get("data", [])
+    anomaly_text = json.dumps(anomalies, ensure_ascii=False, indent=2)
     fallback = (
         "数据诊断：近 7 天发现以下重点信号：\n"
-        f"{anomaly_text}\n\n"
+        f"{_format_anomalies(anomalies)}\n\n"
         "SKU 趋势与成本异常已获取，供后续策略节点参考。"
     )
     return llm_chat(

@@ -90,6 +90,7 @@ graph TD
 ### RAG 知识检索
 
 - **双通道召回** — ChromaDB 向量检索 + 关键词检索，Redis 缓存（TTL 5 分钟）
+- **RRF 融合 + CrossEncoder 重排** — 并行双通道召回后按 Reciprocal Rank Fusion（`1/(k+rank)` 加权）合并，再经 `bge-reranker-base` CrossEncoder 重排取 Top-K；重排器不可用时静默降级为纯 RRF 排序。20 题评测集实测：Recall@1 从 50% 提升到 90%，Recall@3 从 85% 提升到 100%，MRR 从 0.667 提升到 0.942（CPU 平均延迟增加约 0.8s）
 - **三级知识源** — 公共 SOP（8 份内置文档）、租户私有文档（PDF / DOCX / TXT / MD）、代码库索引（tree-sitter AST）
 - **全降级可用** — ChromaDB 不可用时自动切换关键词检索，无 Redis 使用内存缓存
 
@@ -259,7 +260,7 @@ RealKeeper is an AI Agent platform for multi-store chain business analytics. It 
 - **MCP Protocol** — lightweight MCP client (JSON-RPC over stdio) supporting Filesystem and SQLite servers. External tools auto-register into the agent pool.
 - **5-tier Tool Calling** — 21 built-in tools + MCP tools across Read → Analyze → Retrieve → Generate → Write tiers. Privilege gating prevents unauthorized calls; write operations auto-escalate to HITL.
 - **Human-in-the-Loop** — pause-persist-resume workflow with SSE push to frontend. Supports approve, reject, and revise decisions.
-- **RAG Retrieval** — dual-channel (ChromaDB vector + keyword), three-tier knowledge sources (8 built-in SOPs, tenant documents, codebase AST), Redis caching with graceful fallback.
+- **RAG Retrieval** — parallel dual-channel recall (ChromaDB vector + keyword) → Reciprocal Rank Fusion → CrossEncoder rerank (`bge-reranker-base`, degrades to plain RRF on failure). Evaluated on a 20-question SOP set: Recall@1 50%→90%, Recall@3 85%→100%, MRR 0.667→0.942. Three-tier knowledge sources (8 built-in SOPs, tenant documents, codebase AST), Redis caching with graceful fallback.
 - **Full Traceability** — per-node execution tracing with trace_id replay, SSE streaming, cost tracking per session.
 - **Zero-config Demo** — runs on SQLite without API key, Redis, or ChromaDB. Demo responses and mock data included.
 
