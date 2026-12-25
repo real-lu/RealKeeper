@@ -24,6 +24,8 @@ _COLLECTION_NAME = "realkeeper_knowledge_v2"
 
 def _get_ef():
     try:
+        if not get_settings().rag_vector_enabled:
+            return None
         import os
         os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
         from chromadb.utils import embedding_functions
@@ -67,6 +69,9 @@ def ingest_documents() -> dict:
     """Ingest Markdown knowledge into ChromaDB when available."""
 
     settings = get_settings()
+    if not settings.rag_vector_enabled:
+        return {"success": False, "documents": 0, "chunks": 0, "backend": "keyword",
+                "error": "vector RAG disabled (RAG_VECTOR_ENABLED=false)"}
     docs = _read_markdown_files()
     chunks = []
     metadatas = []
@@ -149,6 +154,10 @@ def query_knowledge(query: str, top_k: int = 4, collection: str = None) -> list[
         return cached
 
     settings = get_settings()
+    if not settings.rag_vector_enabled:
+        results = _keyword_query(query, top_k)
+        redis_client.set_json(cache_key, results, ttl=300)
+        return results
     try:
         import chromadb
 

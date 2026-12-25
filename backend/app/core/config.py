@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./realkeeper.db"
     redis_url: str = ""  # e.g. "redis://localhost:6379/0" — empty disables Redis (falls back to in-memory)
     chroma_dir: str = "./data/chroma"
+    # Disable vector RAG (e.g. in tests/CI) to keep torch/chromadb out of the process
+    rag_vector_enabled: bool = True
     code_embedding_model: str = "paraphrase-multilingual-MiniLM-L12-v2"
     code_embedding_cache_dir: str = "./data/huggingface"
     jwt_secret: str = "change-me-in-production"
