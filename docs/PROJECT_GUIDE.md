@@ -153,9 +153,141 @@ Agent 引擎是这个项目的心脏。下面按「从用户提问到最终报�
 3. 未命中 Skill → LLM 意图分类（见 4.2 节节点 0），按意图决定：`general_chat` 走直答节点；`data_management` 走数据编辑节点；其余走完整诊断流水线
 4. 前端也可以显式指定引擎（`/stream-diagnose` 强制工作流、`/stream-react` 强制 ReAct），Settings 页可自定义 API key/模型
 
-### 4.2 LangGraph 工作流：11 个节点逐个拆解
+### 4.2 Agent 完整执行流程（七条路由）
+
+请求进入 `POST /api/agent/stream` 后的路由决策树（与 `build_graph()` 的条件边一一对应）：
+
+```mermaid
+graph TD
+    A[用户输入] --> R{入口分发}
+    R -->|触发词命中 Skill| S[skill_executor 执行插件]
+    R -->|进入 LangGraph| B[intent_router 意图分类]
+    B -->|skill:*| S
+    B -->|general_chat| G[general_chat 直答]
+    B -->|data_management| D[data_editor 写操作·权限门控]
+    B -->|knowledge_query| F[rag_strategist 检索问答]
+    B -->|其余业务意图| I[data_analyst 取数诊断]
+    S --> E[END 输出结果]
+    G --> E
+    D --> E
+    I -->|dashboard_query| M[report_generator 直接出报告]
+    I --> J[fetch_context 外部环境]
+    J --> F
+    F -->|knowledge_query| M
+    F --> K[risk_controller 风险评估]
+    K --> H[human_approval 审批门 Phase 1 到此暂停]
+    H -->|批准| C[copywriter 文案 Phase 2 恢复]
+    C --> M
+    H -->|驳回| X[流程终止]
+    M --> E
+```
+
+#### 路由 1：Skill 快车道（最快，1 步出结果）
+
+```
+用户输入 → SkillRegistry.match_intent（触发词匹配，先过分析意图保护正则）
+→ 命中 → intent=skill:xxx → skill_executor 调用插件的工具与专属知识库 → END
+```
+
+- 前端看到：thinking 事件（Skill 命中信息）→ final_answer
+- 适用：「帮我回复这条差评」「国贸店经营健康度怎么样」这类垂直问题
+- 未命中 Skill 且带分析意图词 → 强制进路由 6，防止复杂归因被模板答案劫持
+
+#### 路由 2：general_chat 闲聊直答（1 步）
+
+```
+LLM 意图分类为 general_chat（问候/闲聊/无业务数据需求）
+→ general_chat 节点 LLM 直接回答 → END
+```
+
+- 前端看到：单个 final_answer 事件
+- 不取数、不检索、不审批
+
+#### 路由 3：data_management 数据编辑（2 步，带权限门控）
+
+```
+意图分类为 data_management
+→ data_editor：LLM 从自然语言提取结构化 JSON（action + 参数）
+→ 校验 action ∈ {add_product, add_staff, add_store_metric}
+→ 调用 Write 层工具执行（受五级权限门控，越权抛 PrivilegeEscalationError）
+→ END
+```
+
+- 前端看到：tool_result 事件（操作结果），支持表单二次确认（AgentFormCard）
+- 例子：「帮我加一个卖 30 块的提拉米苏」→ add_product{name: 提拉米苏, price: 30}
+
+#### 路由 4：knowledge_query 知识问答（3 步，无审批）
+
+```
+意图分类为 knowledge_query
+→ rag_strategist：检索知识库 + LLM 基于上下文作答 → report_generator → END
+```
+
+- 跳过数据分析师与审批门——问知识不需要取数，也不产生需要审批的策略
+- 前端看到：rag_reference 事件（引用卡片）→ final_answer
+
+#### 路由 5：dashboard_query 纯数据报告（3 步，无审批）
+
+```
+意图分类为 dashboard_query
+→ data_analyst 取数诊断 → 直接 report_generator → END
+```
+
+- 跳过外部环境、RAG 与审批——「给我一份经营数据概况」只需要数据汇总
+
+#### 路由 6：完整诊断流水线（主力路由，8-10 步 + HITL）
+
+适用：anomaly_diagnosis（为什么退单率高）、data_query、marketing_plan、financial_analysis、customer_insight、competitor_analysis、store_operation。
+
+```
+Phase 1（主图）：
+  data_analyst   取 6 类 BI 信号 + 异常建任务 + LLM 总结诊断
+  → fetch_context 外部环境（天气/节假日/活动）注入上下文
+  → rag_strategist 检索 SOP（RRF+重排）→ 生成策略 → 风险初评 + 引用落袋
+  → risk_controller 风险归一化（等级/是否审批/理由/评估方式）
+  → human_approval 创建审批单 → Phase 1 到此暂停
+    （SSE 推 approval_required 事件，graph_state 全量序列化落库，
+     trace 状态 = awaiting_approval，前端弹审批卡片）
+
+Phase 2（批准后，stream-resume 触发）：
+  反序列化恢复状态 → 编译 Phase 2 子图
+  → copywriter 生成五渠道营销文案 → 落地为活动草稿
+  → report_generator 汇总全流程产物 → 输出最终报告 → END
+```
+
+- 前端完整体验：提问 → 管线图逐节点点亮（意图/数据/环境/RAG/风险）→ 弹审批卡片 → 点批准 → 文案与报告节点继续点亮 → 最终报告渲染
+- 驳回：approval 状态置 rejected，流程终止，trace 状态 failed
+- 注意：走完整诊断流的查询**结构性必经审批门**——审批不是按风险分数可选的，而是流水线的强制停点；风险等级与理由作为审批卡片的决策依据展示
+
+#### 路由 7：ReAct 引擎（独立通道）
+
+```
+POST /api/agent/stream-react
+→ LLM 拿到 21 个工具清单，自主决策：
+   思考（我要查什么）→ 行动（调工具）→ 观察（工具结果）→ 循环
+→ 多轮后给出最终回答
+```
+
+- 支持 history 多轮对话传入；适合「昨天营收多少」这类一两轮工具调用就能答完的开放问题
+- 与工作流共享工具池、权限门控、SSE 流式与 trace 持久化
+
+#### 失败与降级路径（贯穿所有路由）
+
+```
+任一节点抛异常 → SSE 队列收到 __error__ → 前端收 error 事件 → trace 状态 failed
+LLM 超时/失败 → 节点内部规则引擎兜底输出（管线不断、报告不空）
+向量库不可用 → 关键词检索接管
+重排器不可用 → 纯 RRF 排序
+Redis 不可用 → 内存缓存
+```
+
+---
+
+### 4.3 LangGraph 工作流：节点逐个拆解
 
 工作流用 LangGraph `StateGraph` 编排，所有节点共享一个 `AgentState`（TypedDict），每个节点读状态、做事、写回增量结果。
+
+主图注册 10 个节点（意图路由/Skill 执行/数据分析/外部环境/RAG 策略/风险控制/审批门/数据编辑/直答/报告生成），另有 2 个节点（文案生成/报告生成）组成审批后的 Phase 2 子图——文案阶段只在人工批准后运行。下面按执行顺序逐个拆解。
 
 #### 节点 0：intent_router（意图路由）
 
@@ -193,15 +325,20 @@ Agent 引擎是这个项目的心脏。下面按「从用户提问到最终报�
 
 #### 节点 4：risk_controller（风险控制）
 
-**做什么**：读取风险评估结果，归一化为 `{risk_level, requires_approval, reasons, generation_mode}` 结构，写入状态。评估方式有两种：
+**做什么**：读取风险评估结果，归一化为 `{risk_level, requires_approval, reasons, generation_mode}` 结构写入状态。评估方式两种：
 - LLM 评估：把策略与预算给 LLM 判风险等级并给理由
-- 规则引擎兜底：按预算阈值（低于 ¥5000 低风险）+ 方案具体性判断，LLM 挂掉时自动切换
+- 规则引擎兜底：按预算阈值 + 方案具体性判断，LLM 挂掉时自动切换
 
-#### 节点 5：human_approval（审批门，HITL 核心）
+注意：`requires_approval` 字段主要用于审批卡片展示；是否走审批门由意图路由决定（轻意图绕过，完整诊断流必经）。
+
+#### 审批门节点：human_approval（HITL 核心，Phase 1 终点）
 
 **做什么**：
-1. 若 `requires_approval = true`：创建审批提案（策略摘要、预估成本、预期收益、审批单 ID），**把整个工作流中间状态序列化持久化，然后暂停**
-2. 若不需要审批：直接放行到下一节点
+1. 用 LLM 生成审批提案（策略摘要 + 预估成本 + 预期收益，100 字内，LLM 挂掉用固定模板兜底）
+2. 创建 AgentApproval 审批单（status=pending，关联 trace_id）
+3. 返回提案内容——工作流在此 END，主图到审批门为止
+
+**路由上的关键事实**：走完整诊断流的查询必然停在审批门——这是结构性设计（Phase 1 图里 human_approval 后面没有边），审批不是「高风险才触发」的可选项。risk_controller 产出的风险等级与理由展示在审批卡片上作为决策依据。只有 knowledge_query / dashboard_query 这类轻意图在条件边上绕过审批门。
 
 **暂停-恢复的完整实现分六步**（这是项目最核心的生产级设计）：
 
@@ -238,14 +375,14 @@ Agent 引擎是这个项目的心脏。下面按「从用户提问到最终报�
 - 状态序列化对不可序列化值做字符串化兜底，保证任何节点组合都能暂停
 - 审批记录独立成表（AgentApproval），与 trace 分离，方便审计「谁在什么时候批了什么」
 
-#### 节点 6：copywriter（文案生成）
+#### Phase 2 节点：copywriter（文案生成，批准后执行）
 
 **做什么**：
 1. 调 `generate_campaign_copy` 工具生成五渠道文案：短信、小程序 Push、公众号推文、外卖平台标题、员工话术
 2. 内层已经产出 LLM 级文案时（带 `generation_mode: llm` 标记）直接采用，**跳过外层二次润色调用**——早期版本内外两层各调一次 LLM，外层超时降级时会把降级提示拼进 JSON，产生脏数据
 3. 输出统一为 JSON 结构，报告渲染时转成 Markdown 分渠道列表
 
-#### 节点 7：report_generator（报告生成）
+#### 报告节点：report_generator（两个阶段共用）
 
 **做什么**：把全流程产物拼装成结构化 Markdown 报告，固定章节：用户问题 → 数据诊断 → 外部因素 → SOP 引用 → 营收预测 → 周期对比 → 门店排名 → 自动告警 → 策略建议 → 风险与审批 → 可执行下一步 → 营销文案。所有 JSON 型数据（风险结构、文案结构、异常列表）先经过格式化函数转成人类可读的 Markdown 列表，绝不把原始 JSON 直接塞进报告。
 
@@ -259,7 +396,7 @@ Agent 引擎是这个项目的心脏。下面按「从用户提问到最终报�
 
 每个节点执行完都会 `_append_message` 把摘要追加到 `messages` 列表——这是全程留痕的基础，报告生成与 trace 回放都依赖它。
 
-### 4.3 SSE 实时流：前后端如何通信
+### 4.4 SSE 实时流：前后端如何通信
 
 Agent 执行是同步阻塞的（LangGraph 逐节点跑），但前端需要实时看到进度。实现用了「后台线程 + 异步队列」模型：
 
@@ -271,7 +408,7 @@ Agent 执行是同步阻塞的（LangGraph 逐节点跑），但前端需要实�
 
 **为什么这么做**：LangGraph 节点是同步函数，直接在 async 上下文里跑会阻塞事件循环；队列模型把「同步执行」和「异步推送」解耦，任何节点耗时都不会卡住其他请求。
 
-### 4.4 工具体系与五级权限门控
+### 4.5 工具体系与五级权限门控
 
 **工具清单**（21 个，OpenAI Function Calling 格式注册）：
 
@@ -294,7 +431,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 
 **设计意图**：让「Agent 想动数据」这个动作结构性绕不过人——即使 LLM 幻觉要删库，权限门控也会拦住并转人工。
 
-### 4.5 Skill 插件系统
+### 4.6 Skill 插件系统
 
 **定位**：把垂直场景做成即插即用的「小 Agent」，命中触发词后绕过通用管线快速出结果。
 
@@ -321,7 +458,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 
 **扩展一个新 Skill 的步骤**：新建模块 → 定义 SkillSchema（触发词/工具/知识源）→ 实现执行函数 → import 注册。不需要动路由和前端代码。
 
-### 4.6 RAG 检索管线
+### 4.7 RAG 检索管线
 
 **三级知识源**：
 
@@ -370,7 +507,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 
 换更强模型（如 `bge-reranker-v2-m3`）只需改一行配置。
 
-### 4.7 可观测性：Trace、SSE、成本治理
+### 4.8 可观测性：Trace、SSE、成本治理
 
 **Trace 持久化**：
 1. 运行开始即创建 trace 记录（trace_id + 用户问题 + status=running）
@@ -386,7 +523,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 3. reasoning 模型（deepseek-v4-pro）的思考 token 会先消耗 max_tokens 配额：检测到 `finish_reason=length` 且内容为空时自动按 2 倍扩大配额重试（上限 4000），避免静默降级到兜底文案；超时上限同步放宽到 90 秒
 4. 全链路兜底：LLM 超时/失败时每个节点都有规则引擎降级输出，管线永不中断，报告永不空白
 
-### 4.8 ReAct Agent
+### 4.9 ReAct Agent
 
 独立引擎（`/stream-react`），与工作流的区别：
 
@@ -395,7 +532,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 
 两者共享工具池、权限门控、SSE 流式与 trace 持久化。简单数据问题（「昨天营收多少」）ReAct 一两轮工具调用就能答完，不需要跑 11 个节点。
 
-### 4.9 MCP 协议扩展
+### 4.10 MCP 协议扩展
 
 **做什么**：让 Agent 能调用外部 MCP Server 的工具，演示标准协议扩展能力。
 

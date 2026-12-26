@@ -42,24 +42,30 @@
 
 ```mermaid
 graph TD
-    A[用户输入] --> B[intent_router]
-    B -->|Skill 命中| C[skill_executor]
-    B -->|通用查询| D{路由判断}
-    C --> E[END]
-    D -->|知识查询| F[rag_strategist]
-    D -->|数据管理| G[data_editor]
-    D -->|一般对话| H[general_chat]
-    D -->|其他| I[data_analyst]
-    I --> J[fetch_context]
-    J --> F
-    F --> K[risk_controller]
-    K -->|高风险| L[human_approval]
-    K -->|低风险| M[report_generator]
-    L --> M
-    M --> E
+    A[用户输入] --> R{入口分发}
+    R -->|Skill 触发词命中| S[skill_executor 执行插件]
+    R -->|LangGraph 意图分类| B[intent_router]
+    B -->|skill: 命中| S
+    B -->|general_chat| G[general_chat 直答]
+    B -->|data_management| D[data_editor 写操作·权限门控]
+    B -->|knowledge_query| F[rag_strategist 检索问答]
+    B -->|其余业务意图| I[data_analyst 取数诊断]
+    S --> E[END 输出结果]
     G --> E
-    H --> E
+    D --> E
+    I -->|dashboard_query| M[report_generator]
+    I --> J[fetch_context 外部环境]
+    J --> F
+    F -->|knowledge_query| M
+    F --> K[risk_controller 风险评估]
+    K --> H[human_approval 审批门·Phase 1 暂停]
+    H -->|批准| C[copywriter 文案·Phase 2 恢复]
+    C --> M
+    H -->|驳回| X[流程终止]
+    M --> E
 ```
+
+> 七条路由的逐步流程与 HITL 暂停-恢复时序，见 [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) 第 4.2 节。
 
 ![Agent Pipeline](assets/readme/02-agent-pipeline.png)
 
