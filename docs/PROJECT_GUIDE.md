@@ -1,0 +1,484 @@
+# RealKeeper 项目详解
+
+> 面向连锁餐饮门店的开源 AI BI Agent 平台。
+> 本文档详细介绍每个功能是什么、为什么这样设计、以及每一步是如何实现的。
+> 代码级细节点到为止，聚焦实现思路与流程；具体改动史见 [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md)。
+
+---
+
+## 1. 项目解决什么问题
+
+连锁门店经营者每天面对的问题不是「没有数据」，而是「有数据但不知道该怎么办」：
+
+- 营收跌了，是天气原因、菜品问题还是外卖平台抽佣变化？
+- 退单率升了，该先查包装还是先查配送？
+- 想做个营销活动，文案谁写、预算谁批、效果谁盯？
+
+传统 BI 看板只解决「看到数据」，RealKeeper 解决「数据 → 决策 → 执行」的最后一公里：
+用自然语言提问，AI 自动完成取数、诊断、查经营知识库、评估风险、人工审批、生成营销文案的完整闭环，全程可观测、可审批、可回放。
+
+---
+
+## 2. 整体架构
+
+```
+┌──────────────┐      HTTP/SSE       ┌─────────────────────────────┐
+│  Vue3 前端    │ ──────────────────► │  FastAPI 后端                │
+│  Vite+Tailwind│ ◄────────────────── │  ├─ 业务 API（76 个路由）     │
+│  ECharts 图表 │      JSON 流        │  ├─ Agent 引擎（LangGraph）   │
+└──────────────┘                     │  ├─ Skill 插件                │
+                                     │  ├─ MCP 客户端                │
+                                     │  └─ LLM 客户端（DeepSeek）    │
+                                     └──────┬──────┬──────┬────────┘
+                                            │      │      │
+                                     ┌──────▼┐ ┌───▼───┐ ┌▼─────────┐
+                                     │SQLite │ │ChromaDB│ │Redis(可选)│
+                                     │业务数据│ │向量库  │ │结果缓存   │
+                                     └───────┘ └────────┘ └──────────┘
+```
+
+设计原则：
+
+- **无外部依赖可跑通**：没有 Redis 就用内存缓存，没有 ChromaDB 就用关键词检索，没有 API key 就用规则引擎兜底输出。clone 下来 `uvicorn` 一启动就是完整演示。
+- **前后端彻底分离**：前端只认 `/api` 路由和 SSE 事件流，后端可以独立部署。
+- **LLM 可插拔**：所有 LLM 调用集中在 `deepseek_client.py`，换模型只改一个文件。
+
+---
+
+## 3. 业务功能模块
+
+### 3.1 工作台 Dashboard
+
+**功能**：登录后第一屏，一屏看清经营全貌。
+
+- 四个 KPI 卡片：营收 / 订单 / 客单价 / 净利润，各带环比涨跌
+- 营收趋势折线图，7 天 / 30 天 / 90 天窗口切换
+- 智能体状态卡：SSE 流式输出、RAG 知识库、审批工作流、Trace 回放四项健康自检
+- 最近 AI 决策：最近保存的智能体运行记录，可点进回放
+- 优先任务：异常检测自动生成的待办（如「[中] 北京国贸店: 外卖占比下降」）
+- 热销 SKU TOP5、营销活动摘要
+
+**实现步骤**：
+
+1. 前端加载时并行请求 `/api/dashboard/overview`、`/api/agent/traces?limit=3`、`/api/tasks`、`/api/sku/list`、`/api/marketing/campaigns`
+2. 后端从 `business_metrics_daily` 表按门店/时间窗聚合计算 KPI 与环比
+3. 趋势图数据来自 `/api/dashboard/trends`，前端 ECharts 渲染，时间窗切换时重拉
+4. 优先任务来自异常检测自动创建的 Task 表记录，按严重度排序
+
+### 3.2 AI 分析（核心交互入口）
+
+**功能**：对话式提问。输入「深圳南山店最近为什么退单率高？给出整改建议」，前端实时展示每个智能体节点的执行进度，高风险动作弹出审批卡片，批准后自动续跑，最终输出结构化 Markdown 诊断报告，可复制/下载。
+
+**实现步骤**：
+
+1. 用户点击发送，前端 POST `/api/agent/stream`，后端返回 SSE 事件流
+2. 前端按事件类型渲染：`node_start` 点亮管线节点、`tool_result` 展示工具输出、`thinking` 展示 LLM 思考摘要、`approval_required` 弹审批卡、`final_answer` 渲染报告
+3. 报告区用 Markdown 渲染器把报告文本转为富文本，附「复制报告」「下载 Markdown」按钮
+4. 左侧历史记录存 localStorage，点击可重放历史 trace
+
+### 3.3 数据报表
+
+**功能**：三个分析视图（营收分析/商品分析/渠道分析）、品类营收占比环形图、星期×时段的营收热力图、导出 Excel。
+
+**实现步骤**：
+
+1. 后端 `/api/reports/*` 从 `business_metrics_daily` 与 `sku_performance` 聚合
+2. 品类占比按 `category` 字段分组求和营收；时段热力图按日期的星期与小时交叉聚合
+3. 导出走 `/api/dashboard/export?format=csv`，前端生成文件下载
+4. 门店/时间筛选器变化时重拉对应接口
+
+### 3.4 商品管理
+
+**功能**：SKU 卡片墙（7 日销量/单价/毛利率/退款率/缺货次数），分类筛选 chips，搜索，新增/编辑/删除/批量删除，图片上传。
+
+**实现步骤**：
+
+1. 数据来源是 `sku_performance` 表（每门店每天每 SKU 一行销量快照）
+2. `/api/sku/list` 支持门店/分类/搜索词三个过滤维度，分类计数独立聚合用于渲染 chips
+3. 新增走 `/api/sku/add`（表单含图片上传，存本地 `uploads/` 目录）
+4. 删除是软逻辑：删除对应 sku_performance 行
+
+### 3.5 人员 / 门店管理
+
+**功能**：员工档案表（姓名/门店/角色/手机/状态/薪资/入职日期）、门店卡片（今日营收/订单/评分/员工数/席位/商圈/目标达成进度条），均支持筛选、新增、编辑、批量删除。
+
+**实现步骤**：
+
+1. `staff` 和 `stores` 两张表，CRUD 走对应 REST 路由
+2. 门店卡片的今日营收/订单从当日 `business_metrics_daily` 实时聚合
+3. 目标达成进度 = 当日营收 / 门店日目标
+
+### 3.6 营销中心
+
+**功能**：活动列表（触达人数/点击/转化率/ROI/进度条/状态标签）、文案模板、渠道配置，AI 生成文案自动落地为草稿活动。
+
+**实现步骤**：
+
+1. `marketing_campaigns` + `campaign_results` 两张表
+2. Agent 审批通过后自动创建 `draft` 状态活动草稿（见 4.3 节 HITL）
+3. 「数据概览」按钮弹出该活动关联的经营数据上下文
+
+### 3.7 财务中心
+
+**功能**：P&L 三卡（总营收/总支出/净利润，三者严格满足 营收−支出=净利润）、成本结构五项分析（食材/人工/房租/平台抽佣/其他）、月度利润趋势柱状图、交易流水（收入/支出）、导出财报；月份选择器动态联动。
+
+**实现步骤**：
+
+1. `/api/finance/overview` 从 `business_metrics_daily` 按日期区间聚合营收与净利润
+2. 成本结构从净利润反推拆分（食材=营收×(1−毛利率)、固定成本=营收×42% 再按人工/房租/杂项比例拆分、抽佣取实际值），保证与净利润口径数学自洽——这是修过的一个重要 bug：早期版本两套独立公式导致「营收−支出 ≠ 净利润」差了 120 万
+3. 月份选择器前端动态生成最近 6 个月，切换时带 `start_date/end_date` 重拉
+4. 交易流水由每日指标派生（每店每天生成「日营收」收入与「平台抽佣」支出两条记录）
+
+---
+
+## 4. Agent 详解（核心）
+
+Agent 引擎是这个项目的心脏。下面按「从用户提问到最终报告」的顺序，把每一步如何实现讲清楚。
+
+### 4.1 双引擎 + 自动路由
+
+**为什么需要两个引擎**：单一引擎无法同时满足「简单问题秒回」和「复杂问题深度分析」。差评回复不需要跑 8 个节点，营收归因诊断不能只靠单轮 ReAct。
+
+**两个引擎**：
+
+| 引擎 | 适用场景 | 特点 |
+|---|---|---|
+| **LangGraph 工作流** | 复杂归因诊断、营销策略 | 11 节点固定流水线，每步职责明确，可暂停审批 |
+| **ReAct Agent** | 开放式数据问答 | LLM 自主决定调用哪个工具，思考→行动→观察循环，最多多轮 |
+
+**自动路由的实现步骤**（`POST /api/agent/stream` 入口）：
+
+1. 请求进来先过 **Skill 快车道**：`SkillRegistry.match_intent(query)` 用触发词匹配垂直插件（差评回复、健康度诊断）。命中 → 直接进 Skill 执行，秒级返回
+2. 快车道有一个**分析意图保护正则**：查询里含「为什么/趋势/对比/排名/率/原因/建议」等词时跳过 Skill 快车道，强制走完整工作流。这是修过的真实 bug——「深圳南山店为什么退单率高」曾被「退单」触发词劫持进差评插件，只回了模板文案
+3. 未命中 Skill → LLM 意图分类（见 4.2 节节点 0），按意图决定：`general_chat` 走直答节点；`data_management` 走数据编辑节点；其余走完整诊断流水线
+4. 前端也可以显式指定引擎（`/stream-diagnose` 强制工作流、`/stream-react` 强制 ReAct），Settings 页可自定义 API key/模型
+
+### 4.2 LangGraph 工作流：11 个节点逐个拆解
+
+工作流用 LangGraph `StateGraph` 编排，所有节点共享一个 `AgentState`（TypedDict），每个节点读状态、做事、写回增量结果。
+
+#### 节点 0：intent_router（意图路由）
+
+**做什么**：
+1. 先查 Skill 注册表（关键词匹配），命中则设置 `active_skill` 并带出该 Skill 的知识源与工具清单，后续节点按 Skill 路径执行
+2. 未命中则调 LLM 做意图分类。System prompt 要求**只返回 JSON**：意图枚举（11 种：general_chat / data_query / anomaly_diagnosis / knowledge_query / marketing_plan / data_management / report_generation / store_operation / financial_analysis / customer_insight / competitor_analysis）+ 需要的工具名 + 简短理由
+3. LLM 失败或返回非法 JSON 时，退化为关键词规则分类（「为什么/下降」→ anomaly_diagnosis 等）
+
+**输出**：`intent`、`tools_needed` 写入状态，条件边据此决定走哪条支线。
+
+#### 节点 1：data_analyst（数据分析师）
+
+**做什么**（实现位于 `nodes/data_analysis.py`）：
+1. 一次性采集六类 BI 信号：近 7 天业务异常检测、SKU 趋势报告、成本异常、营收预测、周期对比（本周 vs 上周）、门店排名
+2. 每类信号由对应工具函数查 `business_metrics_daily` / `sku_performance` 计算，不经过 LLM——**数据计算全部确定性代码，只有总结才用 LLM**，避免模型算错数
+3. 异常项自动创建 Task 待办（标题中文化：`[中] 门店名: 外卖占比下降`）
+4. 把结构化信号喂给 LLM，要求 50 字以内总结关键发现；LLM 挂掉则用预格式化的异常清单兜底
+
+**输出**：`data_analysis`（自然语言诊断）、`anomalies`（结构化异常列表）、`metrics`（预测/对比/排名原始数据，供报告使用）。
+
+#### 节点 2：fetch_context（外部环境）
+
+**做什么**：查 `external_factors` 表拿当日门店的外部信号——天气、节假日、周边活动、客流等级、影响程度。比如「雨天 + 配送延迟」会作为诊断依据注入后续策略。每条外部因素由 seed 按门店商圈特征生成（科技园店有发布会人流、景区店有节假日客流暴涨）。
+
+#### 节点 3：rag_strategist（RAG 策略顾问）
+
+**做什么**：
+1. 判断查询类型决定检索源：代码类问题（含「代码/函数/报错」等关键词或文件后缀）走代码库 RAG；业务问题走 SOP/租户知识库
+2. 构造检索 query（用户原问 + 诊断摘要拼接）
+3. 执行检索管线（见 4.6 节），拿到 top 命中文档
+4. 拼装 `SOP_CONTEXT` / `CODE_CONTEXT` 上下文块，调 LLM 生成策略建议——prompt 用中文、明确要求「3-5 条要点、200 字内、不输出思考过程」（英文长 prompt 会让 reasoning 模型过度思考导致超时，这是踩过的坑）
+5. 顺手做风险评估的输入准备，保存引用文档列表（带重排元数据，前端渲染证据徽章）
+
+**输出**：`strategy`（策略建议）、`rag_references`（引用列表）、`risk_assessment`（风险初评）。
+
+#### 节点 4：risk_controller（风险控制）
+
+**做什么**：读取风险评估结果，归一化为 `{risk_level, requires_approval, reasons, generation_mode}` 结构，写入状态。评估方式有两种：
+- LLM 评估：把策略与预算给 LLM 判风险等级并给理由
+- 规则引擎兜底：按预算阈值（低于 ¥5000 低风险）+ 方案具体性判断，LLM 挂掉时自动切换
+
+#### 节点 5：human_approval（审批门，HITL 核心）
+
+**做什么**：
+1. 若 `requires_approval = true`：创建审批提案（策略摘要、预估成本、预期收益、审批单 ID），**把整个工作流中间状态序列化持久化，然后暂停**
+2. 若不需要审批：直接放行到下一节点
+
+**暂停-恢复的完整实现分六步**（这是项目最核心的生产级设计）：
+
+```
+第 1 步 触发暂停
+  hitl 节点生成提案，创建 AgentApproval 记录（status=awaiting）
+
+第 2 步 状态序列化
+  _save_graph_state() 遍历 AgentState 每个键值：
+  JSON 可序列化的原样存；不可序列化的转字符串。
+  整包存进 AgentTrace.graph_state 字段，trace 状态改为 awaiting_approval
+
+第 3 步 前端呈现
+  SSE 推 approval_required 事件，前端弹出审批卡片
+  （策略摘要 + 批准/驳回按钮），流程在此停止
+
+第 4 步 人工决策
+  运营点击批准 → POST /api/agent/approve
+  后端更新 approval 状态为 approved，同时创建营销活动草稿
+
+第 5 步 恢复执行
+  GET /api/agent/stream-resume?trace_id=xxx
+  _load_graph_state() 反序列化恢复 AgentState
+  编译一个只含「copywriter → report_generator」的 Phase 2 子图
+  （因为前半段已经执行完，从断点继续即可）
+
+第 6 步 续播
+  Phase 2 子图放入独立线程执行，事件继续走 SSE 队列推给前端
+  前端无缝续播剩余节点，最终收到 final_answer
+```
+
+**设计要点**：
+- 恢复不重放已执行节点——断点续跑，省 token 也省时间
+- 状态序列化对不可序列化值做字符串化兜底，保证任何节点组合都能暂停
+- 审批记录独立成表（AgentApproval），与 trace 分离，方便审计「谁在什么时候批了什么」
+
+#### 节点 6：copywriter（文案生成）
+
+**做什么**：
+1. 调 `generate_campaign_copy` 工具生成五渠道文案：短信、小程序 Push、公众号推文、外卖平台标题、员工话术
+2. 内层已经产出 LLM 级文案时（带 `generation_mode: llm` 标记）直接采用，**跳过外层二次润色调用**——早期版本内外两层各调一次 LLM，外层超时降级时会把降级提示拼进 JSON，产生脏数据
+3. 输出统一为 JSON 结构，报告渲染时转成 Markdown 分渠道列表
+
+#### 节点 7：report_generator（报告生成）
+
+**做什么**：把全流程产物拼装成结构化 Markdown 报告，固定章节：用户问题 → 数据诊断 → 外部因素 → SOP 引用 → 营收预测 → 周期对比 → 门店排名 → 自动告警 → 策略建议 → 风险与审批 → 可执行下一步 → 营销文案。所有 JSON 型数据（风险结构、文案结构、异常列表）先经过格式化函数转成人类可读的 Markdown 列表，绝不把原始 JSON 直接塞进报告。
+
+#### 旁路节点
+
+- **general_chat**：闲聊/无业务数据需求的问题直接 LLM 回答，不跑数据管线
+- **data_editor**：自然语言改数。LLM 从「帮我加一个卖 30 块的提拉米苏」提取结构化 JSON（action: add_product + 参数），调 Write 层工具执行——写操作受权限门控（见 4.4）
+- **skill_executor**：Skill 命中时的执行载体，调 Skill 的工具集与知识源完成垂直任务
+
+#### 状态与消息流
+
+每个节点执行完都会 `_append_message` 把摘要追加到 `messages` 列表——这是全程留痕的基础，报告生成与 trace 回放都依赖它。
+
+### 4.3 SSE 实时流：前后端如何通信
+
+Agent 执行是同步阻塞的（LangGraph 逐节点跑），但前端需要实时看到进度。实现用了「后台线程 + 异步队列」模型：
+
+1. `run_agent_stream()` 创建一个线程安全队列 `queue.Queue()`，把 LangGraph 图放进 daemon 线程执行
+2. 图的每个节点通过回调把事件（node_start / tool_result / thinking / approval_required...）推进队列
+3. FastAPI 的异步生成器侧用 `asyncio.to_thread(queue.get)` 逐条取事件，yield 成 SSE `data:` 帧行
+4. 图执行完推一个哨兵值结束流；异常走 `__error__` 特殊元组，前端收到 error 事件
+5. HITL 暂停时流正常结束（前端弹审批卡），批准后另开 `/stream-resume` 续播
+
+**为什么这么做**：LangGraph 节点是同步函数，直接在 async 上下文里跑会阻塞事件循环；队列模型把「同步执行」和「异步推送」解耦，任何节点耗时都不会卡住其他请求。
+
+### 4.4 工具体系与五级权限门控
+
+**工具清单**（21 个，OpenAI Function Calling 格式注册）：
+
+```
+Read 层     get_daily_summary / get_store_detail / list_all_stores / search_products
+Analyze 层  detect_anomalies / analyze_sku_trends / forecast_metric / compare_periods
+            / rank_stores / calculate_roi / check_external_factors
+Retrieve 层 search_knowledge_base / search_agent_memory
+Generate 层 generate_marketing_strategy / generate_campaign_copy / evaluate_strategy_risk
+Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_staff / add_store_metric
+```
+
+**权限门控的实现步骤**：
+
+1. 每个工具声明所需权限等级（`PrivilegeLevel` 枚举，READ=1 → WRITE=5）
+2. 全局上下文变量 `_privilege_ctx` 记录当前会话权限天花板（默认 RETRIEVE 层，即只读+检索）
+3. 所有工具调用统一走 `execute_tool(name, args)`：先查工具所需等级与当前等级，**所需 > 当前直接抛 `PrivilegeEscalationError`**，调用方捕获后路由到 HITL 审批流程——而不是静默失败
+4. 审批通过后 `set_privilege_level(WRITE)` 提权，Phase 2 子图里的写操作才被放行
+5. ReAct Agent 与工作流共用同一套工具池和门控，行为一致
+
+**设计意图**：让「Agent 想动数据」这个动作结构性绕不过人——即使 LLM 幻觉要删库，权限门控也会拦住并转人工。
+
+### 4.5 Skill 插件系统
+
+**定位**：把垂直场景做成即插即用的「小 Agent」，命中触发词后绕过通用管线快速出结果。
+
+**Skill Schema 契约**（`skills/schema.py`，dataclass 定义）：
+
+| 字段 | 说明 |
+|---|---|
+| `intent_triggers` | 中文触发词列表，命中即路由进该 Skill |
+| `required_tools` | 声明需要的工具（用于权限预检） |
+| `knowledge_sources` | 专属 ChromaDB collection 名（知识隔离） |
+| `workflow_config` | LangGraph 子图结构（nodes/edges/entry） |
+| `output_format` | 输出结构描述，前端据此适配渲染 |
+| `build_subgraph` | 可选工厂函数，注册时编译子图 |
+
+**注册与执行步骤**：
+1. Skill 模块被 import 时构造 `SkillSchema` 并调 `SkillRegistry.register()` 自动注册（import 即注册，无需配置文件）
+2. 用户提问 → `match_intent()` 关键词匹配（分析意图保护正则先过滤，防止复杂问题被劫持）
+3. 命中 → intent_router 设置 `active_skill`，skill_executor 节点按 Skill 声明调它的工具与专属知识库
+4. 输出按 `output_format` 结构返回
+
+**内置两个 Skill**：
+- **review_reply 差评回复**：触发词「差评/投诉/难吃/态度差…」；流程 = 检索差评响应 SOP（专属 collection）→ LLM 生成专业回复 + 内部处理建议
+- **store_health 健康度诊断**：触发词「营收下降/生意不好/健康度…」；流程 = 采集多维 BI 数据 → LLM 归因分析 → 输出改善建议
+
+**扩展一个新 Skill 的步骤**：新建模块 → 定义 SkillSchema（触发词/工具/知识源）→ 实现执行函数 → import 注册。不需要动路由和前端代码。
+
+### 4.6 RAG 检索管线
+
+**三级知识源**：
+
+| 层 | 内容 | 存储 |
+|---|---|---|
+| 公共 SOP | 8 份内置经营手册（退单治理/雨天外卖/高毛利策略/差评响应/新店开业/节假日营销/低客流恢复/本地活动营销） | `realkeeper_knowledge_v2` collection |
+| 租户文档 | 用户上传的 PDF/DOCX/TXT/MD | `tenant_knowledge_documents` 表 + 独立 collection |
+| 代码库 | tree-sitter AST 解析的函数/类（支持 Python/JS/Java，可选依赖缺失时自动降级关键词） | 独立 collection |
+
+每个 Skill 还有自己的专属 collection——**知识按租户和场景隔离，互不污染**。
+
+**检索管线五步**（升级后的完整版）：
+
+```
+第 1 步 并行双通道召回
+  向量通道：ChromaDB 语义检索（bge-small-zh-v1.5 嵌入），取 top8
+  关键词通道：分词后全文匹配打分排序，取 top8
+  两通道用线程池同时跑，任一通道失败静默返回空列表
+
+第 2 步 RRF 融合
+  每个文档得分 = Σ 各通道 1/(60 + rank)
+  向量通道是 chunk 级、关键词是文档级，按 source+title 合并去重，
+  命中通道记入 channels 字段（前端徽章展示用）
+
+第 3 步 CrossEncoder 重排
+  bge-reranker-base 对 (query, snippet) 逐对打分
+  按分数重排，取 top_k 返回
+  重排器加载失败或预测异常 → 保留 RRF 顺序（静默降级）
+
+第 4 步 结果标注
+  每条结果带 reranked / rerank_score / channels 元数据
+  前端引用卡片渲染「RRF+Rerank 0.99」徽章，悬停展示完整链路
+
+第 5 步 缓存
+  结果整体缓存 5 分钟（Redis，无 Redis 时内存），减少重复检索
+```
+
+**效果数据**（20 题 SOP 评测集，`python -m app.tests.eval_rag_ab` 可复现）：
+
+| 指标 | 仅 RRF 融合 | RRF + 重排 |
+|---|---|---|
+| Recall@1 | 50% | **90%** |
+| Recall@3 | 85% | **100%** |
+| MRR | 0.667 | **0.942** |
+| 平均延迟（CPU） | 0.23s | 1.03s |
+
+换更强模型（如 `bge-reranker-v2-m3`）只需改一行配置。
+
+### 4.7 可观测性：Trace、SSE、成本治理
+
+**Trace 持久化**：
+1. 运行开始即创建 trace 记录（trace_id + 用户问题 + status=running）
+2. 每个节点的事件（node/thinking/tool_result/duration）追加进 `steps_json`
+3. 结束时写 `final_answer` 与最终状态（completed/failed/awaiting_approval）
+4. 前端可按 trace_id 回放完整步骤（`/replay/{trace_id}`），也可删除
+
+**SSE 流式**：见 4.3 节。事件粒度到「每个工具调用」——前端能看到「正在调用 detect_anomalies…」级别的实时反馈。
+
+**成本治理**（`deepseek_client.py`）：
+1. 每次调用前检查会话累计费用，超过 `AGENT_BUDGET_YUAN`（默认 ¥0.50）直接拒绝请求，绝不超支
+2. 响应后从 `usage` 提取真实 token 数计费并打印日志——不估算，按 API 实报记账
+3. reasoning 模型（deepseek-v4-pro）的思考 token 会先消耗 max_tokens 配额：检测到 `finish_reason=length` 且内容为空时自动按 2 倍扩大配额重试（上限 4000），避免静默降级到兜底文案；超时上限同步放宽到 90 秒
+4. 全链路兜底：LLM 超时/失败时每个节点都有规则引擎降级输出，管线永不中断，报告永不空白
+
+### 4.8 ReAct Agent
+
+独立引擎（`/stream-react`），与工作流的区别：
+
+- **工作流**：结构固定，节点顺序由图定义，适合「诊断-策略-审批」这种确定流程
+- **ReAct**：LLM 拿到工具清单后自主决定「下一步调什么工具」，循环执行 思考 → 行动 → 观察结果 → 再思考，直到能回答为止；支持多轮对话历史传入
+
+两者共享工具池、权限门控、SSE 流式与 trace 持久化。简单数据问题（「昨天营收多少」）ReAct 一两轮工具调用就能答完，不需要跑 11 个节点。
+
+### 4.9 MCP 协议扩展
+
+**做什么**：让 Agent 能调用外部 MCP Server 的工具，演示标准协议扩展能力。
+
+**实现步骤**：
+1. 配置 `MCP_SERVERS` 环境变量（JSON 数组，声明 server 名与启动命令）
+2. 后端启动时拉起子进程，通过 stdio 用 JSON-RPC 握手，`tools/list` 拉取工具清单
+3. `mcp_tools_to_agent_schemas()` 把 MCP 工具描述转换成 OpenAI Function Calling 格式，注册进 `TOOL_MAP`——之后 LLM 像调内置工具一样调 MCP 工具
+4. 内置演示：Filesystem MCP（4 个文件操作工具）+ SQLite MCP（3 个查询工具）；未配置时用内存实现兜底，功能不缺失
+
+---
+
+## 5. 数据与演示环境
+
+### 5.1 演示数据生成
+
+启动时若库为空（或 `FORCE_RESEED_DEMO=true`）自动生成：
+
+- 4 家风格化门店（北京国贸/上海静安/深圳南山/杭州西湖），各有商圈特征与经营剧情（静安店近 7 天雨天营收下滑、南山店退单率飙升、西湖店节假日毛利率下滑）——保证 AI 诊断有真实故事可讲
+- 每店 90 天每日指标：营收/订单/毛利/退单率/外卖占比/净利（净利率按餐饮真实水平 ~14.5% 生成：毛利扣人工 22%/房租 12%/杂项 8%/平台抽佣）
+- 每店每天 10 个真实 SKU 的销量快照（生椰拿铁/桂花冷萃/冰美式/提拉米苏等，带定价与单位成本）
+- 外部因素（天气/节假日/活动）、营销活动与效果、SOP 文档、门店员工、Agent 记忆
+- 静安店经营剧情故意与 AI 诊断联动：问「静安店为什么营收下滑」，AI 能从数据里挖出雨天+配送因素
+
+### 5.2 测试与演示数据隔离
+
+pytest 运行在独立数据库（`test_realkeeper.db`）且禁用 seed——API 测试创建的任何记录都不会污染演示库。这是修过的真实事故：早期测试直接写 demo 库，跑一遍测试就多出 39 家「Test Store」。
+
+---
+
+## 6. 技术栈速览
+
+| 层 | 选型 |
+|---|---|
+| 前端 | Vue3 + Vite + Tailwind CSS + ECharts，中英双语切换 |
+| 后端 | FastAPI + LangGraph + Uvicorn，76 个 API 路由 |
+| Agent | LangGraph 工作流（11 节点）+ ReAct 双引擎 + Skill 插件 + HITL 审批 |
+| RAG | ChromaDB + bge-small-zh 嵌入 + bge-reranker-base 重排 + RRF 融合 |
+| LLM | DeepSeek API（deepseek-chat），预算熔断 + 用量审计 + 多级降级 |
+| 数据 | SQLite（零配置）+ Redis 缓存（可选，内存兜底） |
+| 扩展 | MCP 客户端（JSON-RPC over stdio） |
+
+---
+
+## 7. 目录导航
+
+```
+backend/
+  app/agents/graph.py          # LangGraph 工作流（11 节点 + HITL + SSE）
+  app/agents/react_agent.py    # ReAct 引擎
+  app/agents/tool_schemas.py   # 21 工具 + 五级权限门控
+  app/agents/toolkit/          # 工具实现（BI 计算/异常检测/任务创建）
+  app/agents/nodes/            # 工作流节点实现
+  app/skills/                  # Skill 插件（schema/registry/review_reply/store_health）
+  app/mcp/                     # MCP 客户端
+  app/services/rag_service.py  # 双通道召回 + RRF + 重排
+  app/services/deepseek_client.py  # LLM 客户端（预算/重试/降级）
+  scripts/generate_mock_data.py    # 演示数据生成
+  app/tests/eval_rag_ab.py     # 检索 A/B 评测（可复现 README 数据）
+docs/
+  knowledge/                   # 8 份 SOP 经营手册（RAG 语料）
+  OPTIMIZATION_LOG.md          # 优化迭代实录（问题→方案→数据→踩坑）
+frontend/src/views/            # 8 个业务页面
+frontend/src/composables/useAgentAnalysis.js  # Agent 交互与 SSE 解析
+```
+
+---
+
+## 8. 快速上手
+
+```bash
+# 后端（首次会自动生成演示数据；无 API key 也能跑，LLM 输出走规则兜底）
+cd backend
+uv sync                                    # 或 pip install -r requirements.txt
+uvicorn app.main:app --port 8001
+
+# 前端
+cd frontend
+npm install
+npm run dev        # http://localhost:3000
+
+# 登录（登录页可一键填入）
+real@realkeeper.dev / Demo123456!
+
+# 检索 A/B 评测（可选，需 RAG_VECTOR_ENABLED=true，首次下载重排模型）
+cd backend && python -m app.tests.eval_rag_ab
+```

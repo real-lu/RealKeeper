@@ -249,6 +249,11 @@ npm run build           # 构建检查
 node scripts/lint.mjs         # 代码规范检查
 ```
 
+## 项目文档
+
+- **[docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md)** — 项目详解：每个业务模块与 Agent 功能的实现思路、逐步流程与设计取舍（双引擎路由 / 11 节点工作流 / HITL 审批闭环 / 五级权限门控 / Skill 插件 / RAG 检索管线 / 可观测性 / MCP 扩展）
+- **[docs/OPTIMIZATION_LOG.md](docs/OPTIMIZATION_LOG.md)** — 迭代实录：问题 → 方案 → 验证数据 → 踩坑
+
 ## 迭代记录
 
 优化过程实录（问题 → 方案 → 验证数据 → 踩坑）：[docs/OPTIMIZATION_LOG.md](docs/OPTIMIZATION_LOG.md)。包含检索层升级（RRF 融合 + CrossEncoder 重排，Recall@1 50%→90%）的完整评测过程，以及 reasoning 模型配额、Skill 路由误伤、依赖兼容性等问题的修复实录。
