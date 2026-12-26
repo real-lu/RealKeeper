@@ -542,6 +542,161 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 3. `mcp_tools_to_agent_schemas()` 把 MCP 工具描述转换成 OpenAI Function Calling 格式，注册进 `TOOL_MAP`——之后 LLM 像调内置工具一样调 MCP 工具
 4. 内置演示：Filesystem MCP（4 个文件操作工具）+ SQLite MCP（3 个查询工具）；未配置时用内存实现兜底，功能不缺失
 
+### 4.11 场景实战：七个真实问题在 Agent 里的完整旅程
+
+用真实问题逐步走流程。每个步骤标注：节点做什么、工具/LLM 的输入输出、状态变化、前端收到的事件。以下输出均来自真实运行记录。
+
+---
+
+#### 场景 1（主力路由）：「深圳南山店最近为什么退单率高？给出整改建议」（门店=南山店）
+
+**路由判定**：Skill 触发词「退单」虽然命中，但分析意图保护正则识别出「为什么/率/建议」→ 跳过快车道 → LLM 意图分类返回 `anomaly_diagnosis` → 走完整诊断流水线。
+
+**Phase 1 逐步执行**：
+
+| 步骤 | 节点 | 发生了什么 | SSE 事件 |
+|---|---|---|---|
+| 1 | intent_router | LLM 分类 → `anomaly_diagnosis`，需要 detect_anomalies + compare_periods | thinking「识别为：anomaly_diagnosis」 |
+| 2 | data_analyst | 调 detect_anomalies 返回 `[{"store_name":"深圳南山店","type":"refund_spike","severity":"high","evidence":"退单率升至6.00%"}]`；再调 SKU 趋势/成本/预测/对比/排名；LLM 总结：「南山店退单率升至6%；桂花冷萃涨26%毛利77%；轻食甜品高退单；抽佣率6.3%环比降10.1%」 | tool_result（诊断摘要） |
+| 3 | fetch_context | 查外部因素表：`门店3: 企业团购与峰值配送压力增加; 天气:多云; 活动:科技园发布会密集; 影响:medium` | tool_result（外部环境） |
+| 4 | rag_strategist | 检索知识库，RRF+重排命中「退单率治理 SOP」（rerank 0.99）+「雨天外卖 SOP」；LLM 基于 SOP 生成策略：①轻食甜品包装加固与出品抽检 ②桂花冷萃价格回调或搭售 ③每日复盘退单 Top5 原因 ④高峰/雨天防洒漏与超时安抚 ⑤停推低毛利 SKU | rag_reference（引用卡片）+ thinking（策略） |
+| 5 | risk_controller | LLM 评估：`{"risk_level":"medium","requires_approval":true,"reasons":["预算 ¥2000 处于边界，方案信息缺失"]}` | thinking（风险等级 🟡 中） |
+| 6 | human_approval | LLM 生成审批提案：「即日核查临时采购及低毛利 SKU，首屏/话术主推高毛利品…」；创建审批单 → **工作流暂停，状态全量落库** | approval_required（弹审批卡片）→ end |
+
+**人工批准** → `POST /api/agent/approve` → approval 置 approved + 创建活动草稿。
+
+**Phase 2 恢复执行**（stream-resume）：
+
+| 步骤 | 节点 | 发生了什么 |
+|---|---|---|
+| 7 | copywriter | 从断点恢复状态，生成五渠道文案（短信/Push/公众号/外卖标题/员工话术），落地为活动草稿 |
+| 8 | report_generator | 汇总输出最终报告：数据诊断（自然语言）→ 外部因素 → SOP 引用 → 营收预测 → 周期对比 → 排名 → 告警 → 5 条策略要点 → 风险结构化列表 → 五渠道文案列表 |
+
+前端全程：管线图 8 个节点依次点亮 → 审批卡片 → 批准后继续点亮 → Markdown 报告渲染。
+
+---
+
+#### 场景 2（Skill 快车道）：「帮我回复这条差评：等了 40 分钟才上菜，态度还差」
+
+**路由判定**：触发词「差评」命中 review_reply，无分析意图词 → Skill 快车道，不进工作流。
+
+**执行四步**（插件内部小流水线）：
+1. `_analyze_review`：LLM 提取结构化信息 `{"complaint_type":"速度/服务","severity":"高","needs_escalation":true}`（LLM 失败兜底为「其他/中」）
+2. `_match_sop`：按投诉类型查策略表——速度类 →「道歉 + 解释高峰期 + 推荐错峰 + 赠饮品券」，服务类 →「道歉 + 已约谈员工 + 加强培训」
+3. `_generate_reply`：LLM 按策略生成专业回复文案（max_tokens=400，失败兜底固定致歉模板）
+4. `_format_output`：组装「投诉分析 + 匹配策略 + 建议回复 + 内部处理建议」结构化输出
+
+**前端**：1 个 final_answer 事件，秒级返回。不取数、不审批、不生成活动。
+
+---
+
+#### 场景 3（Skill 快车道）：「国贸店最近的经营状况怎么样？」
+
+**路由判定**：触发词「经营状况」命中 store_health 插件。
+
+**执行四步**：
+1. `_collect_data`：调 get_daily_summary / detect_anomalies / compare_periods / rank_stores 采集多维 BI 数据
+2. `_diagnose`：LLM 归因分析（600 tokens 预算，失败兜底「数据不足」）
+3. `_generate_suggestions`：LLM 生成改善建议（500 tokens，兜底固定建议）
+4. `_format_report`：输出完整健康度报告
+
+---
+
+#### 场景 4（直答）：「你好，你能做什么？」
+
+**路由判定**：LLM 意图分类 → `general_chat`。
+
+**执行**：general_chat 节点单次 LLM 调用介绍平台能力 → END。不取数、不检索、不审批。前端一个 final_answer。
+
+---
+
+#### 场景 5（写操作 + 表单确认）：「帮我加一个卖 30 块的提拉米苏」
+
+**路由判定**：关键词「添加」→ `data_management` → data_editor 节点。
+
+**执行**：
+1. LLM 从自然语言提取 `{"action":"add_product","params":{"name":"提拉米苏","price":30,"category":"甜品"}}`
+2. 调 Write 层工具 `add_product`（权限门控：Write=5 > 默认 RETRIEVE=3，越权抛 PrivilegeEscalationError 路由人工确认）
+3. 前端弹 **AgentFormCard 表单**做二次确认（名称/价格/分类预填，用户可改），提交才真正入库
+4. END，返回执行结果
+
+**设计意图**：写操作「权限门控 + 人工表单确认」双保险，LLM 幻觉也写不进数据库。
+
+---
+
+#### 场景 6（知识问答）：「退单率超过多少算异常？」
+
+**路由判定**：关键词「sop/知识/怎么处理」类 → `knowledge_query`。
+
+**执行**：rag_strategist 检索 SOP（跳过取数与审批）→ LLM 基于检索到的《退单率治理 SOP》回答（如「连续 3 天高于 3% 即为异常」）→ report_generator 简版输出 → END。
+
+---
+
+#### 场景 7（纯数据）：「对比所有门店近 7 天营收表现并给出排名」
+
+**路由判定**：「对比/排名」→ `data_query` → 完整流水线。
+
+**执行**：data_analyst 调 compare_periods + rank_stores（杭州西湖 266,867 > 北京国贸 225,170 > 深圳南山 191,632）→ 后续与场景 1 相同（外部环境 → RAG → 风险 → 审批 → 报告）。
+
+---
+
+#### 补充：dashboard_query 直达分支
+
+`data_analyst` 后有一个预留直达分支：意图为 `dashboard_query` 时跳过外部环境/RAG/审批直接出报告。当前意图枚举尚未产出该值，属于为「纯数据汇总场景」预留的扩展点。
+
+---
+
+### 4.12 SSE 事件协议（前端契约）
+
+| 事件 type | 携带字段 | 前端行为 |
+|---|---|---|
+| `agent_start` | trace_id, content(用户问题) | 创建会话气泡，初始化管线图 |
+| `node_start` | node | 管线图对应节点点亮为「执行中」 |
+| `thinking` | node, content, duration_ms | 节点下展示 LLM 思考/分类摘要 |
+| `tool_result` | node, content, anomalies | 展示工具返回（数据/外部环境），anomalies 渲染告警 |
+| `rag_reference` | references[]（含 rerank 元数据） | 渲染引用卡片 + RRF+Rerank 徽章 |
+| `approval_required` | approval_id, proposal, estimated_cost | 弹审批卡片（批准/驳回按钮） |
+| `approval_update` | 状态变更 | 更新审批卡状态 |
+| `final_answer` | content(完整 Markdown), done | 渲染最终报告 + 复制/下载按钮 |
+| `error` | content | 红色错误提示，trace 置 failed |
+| `end` | awaiting_approval? | 流结束；awaiting_approval=true 时保持审批卡等待 |
+
+每个事件统一带 `trace_id / node / done / duration_ms`，trace 步骤按相同结构落库支持回放。
+
+### 4.13 AgentState 全字段表（状态里有什么）
+
+| 字段 | 写入节点 | 内容 |
+|---|---|---|
+| user_query / query / trace_id / store_id / date_range | 入口 | 请求上下文 |
+| intent / tools_needed | intent_router | 意图分类结果 |
+| active_skill / skill_knowledge_sources | intent_router | 命中的 Skill 与知识源 |
+| data_analysis / diagnosis / anomalies / metrics | data_analyst | BI 诊断产物 |
+| external_context | fetch_context | 外部环境文本 |
+| strategy / retrieved_docs / rag_references | rag_strategist | 策略与引用 |
+| risk_assessment | rag_strategist / risk_controller | 风险结构 |
+| hitl_proposal / approval_id / approval_status / hitl_approved | human_approval / resume | 审批信息 |
+| campaign_copy / copy / execution_result | copywriter / approve | 文案与活动落地 |
+| final_report | report_generator / general_chat | 最终输出 |
+| messages | 所有节点 | 全程消息留痕（trace 回放的数据源） |
+
+HITL 暂停时整个状态按「JSON 可序列化原样存、其余转字符串」的策略全量落库，恢复时反序列化继续。
+
+### 4.14 LLM 调用点清单（成本与提示词治理）
+
+一次完整诊断流共 7 次 LLM 调用（另有 Skill 内 4 次）：
+
+| 调用点 | 用途 | 要点 | 兜底 |
+|---|---|---|---|
+| intent_router | 意图分类（JSON） | 只返回 JSON 的强约束 prompt | 关键词规则分类 |
+| data_analyst | 信号总结（50 字约束） | 数据计算在代码、只让 LLM 写总结 | 预格式化异常清单 |
+| rag_strategist | 策略生成 | 中文 prompt + 3-5 条要点 + 200 字内（防 reasoning 过度思考超时） | 检索上下文透传 |
+| risk评估 | 风险等级判定 | 输出结构化风险 JSON | 预算阈值规则引擎 |
+| human_approval | 审批提案（100 字） | 摘要式提案 | 固定提案模板 |
+| copywriter | 五渠道文案（JSON） | 内层工具已产 LLM 文案时跳过本调用 | 模板文案 JSON |
+| report_generator | 直答/数据编辑提取 | data_editor 提取结构化 JSON | 解析失败报错给用户 |
+
+治理机制：会话预算熔断（默认 ¥0.50，超限拒绝请求）→ reasoning 截断自动扩容重试（2x，上限 4000）→ 每次调用按 API 实报 token 计费并打日志 → 全部调用点有规则兜底，管线永不中断。
+
 ---
 
 ## 5. 数据与演示环境
