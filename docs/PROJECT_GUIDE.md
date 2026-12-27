@@ -63,7 +63,7 @@
 1. 前端加载时并行请求 `/api/dashboard/overview`、`/api/agent/traces?limit=3`、`/api/tasks`、`/api/sku/list`、`/api/marketing/campaigns`
 2. 后端从 `business_metrics_daily` 表按门店/时间窗聚合计算 KPI 与环比
 3. 趋势图数据来自 `/api/dashboard/trends`，前端 ECharts 渲染，时间窗切换时重拉
-4. 优先任务来自异常检测自动创建的 Task 表记录，按严重度排序
+4. 优先任务来自异常检测自动创建的 Task 表记录，按严重度排序；也可通过 `/api/tasks/generate` 手动触发规则引擎（营收环比下滑 / 退单飙升 / 毛利下滑三条规则）按当前数据生成告警
 
 ### 3.2 AI 分析（核心交互入口）
 
@@ -128,6 +128,35 @@
 2. 成本结构从净利润反推拆分（食材=营收×(1−毛利率)、固定成本=营收×42% 再按人工/房租/杂项比例拆分、抽佣取实际值），保证与净利润口径数学自洽——这是修过的一个重要 bug：早期版本两套独立公式导致「营收−支出 ≠ 净利润」差了 120 万
 3. 月份选择器前端动态生成最近 6 个月，切换时带 `start_date/end_date` 重拉
 4. 交易流水由每日指标派生（每店每天生成「日营收」收入与「平台抽佣」支出两条记录）
+
+### 3.8 智能数据导入（AI 语义映射）
+
+**功能**：在 Settings 页上传 CSV / Excel，系统自动识别文件对应哪张业务表、把中文表头映射到标准字段、清洗校验、去重，最后流式返回导入报告。支持门店 / 商品 / 营销活动 / 员工四类数据。
+
+**实现步骤**（`agent_import.py`）：
+
+1. 上传后按文件后缀解析（CSV / Excel），抽取表头与样本行
+2. **AI 语义映射**：把表头 + 样本行交给 LLM，让它判断该文件属于哪张目标表、每个表头对应目标表的哪个字段（如「营业额」「营收」「收入」都映射到 revenue）——用户不需要按模板整理表格
+3. LLM 不可用时退化为**别名规则匹配**（`data_cleaning_rules` 内置常见表头别名）
+4. `clean_rows` 逐行清洗：类型转换（字符串→数字/日期）、必填校验、越界值修正，每行标记「可导入 / 已修正 / 跳过」
+5. 按业务键查重（已存在的记录跳过，不重复写入）
+6. 全程通过 SSE 流式返回进度与逐行结果，前端实时显示导入报告
+
+另有基础版 `import_data.py`（规则映射，无 AI），作为对照实现。
+
+### 3.9 认证、安全与工程基建
+
+**认证**：JWT 体系（注册 / 登录 / 登出 / 刷新四个端点），密码 bcrypt 哈希存储；全站 **42 处路由挂 `get_current_user` 保护**——所有写操作与删除操作必须登录；token 过期返回明确的「Session expired」提示，前端 401 自动跳登录页。
+
+**启动自检**：非 local 环境若 JWT_SECRET 仍是默认值，启动直接抛错拒绝运行——防止带着弱密钥上生产。
+
+**限流**：滑动窗口限流中间件（默认 60 次 / 60 秒），配置 Redis 后计数跨进程共享（多进程部署安全），无 Redis 时线程安全内存计数兜底。
+
+**统一响应**：全站 API 走 `api_response` 信封（code/message/data/trace_id），JSON 响应显式声明 UTF-8 编码，避免中文乱码与代理层问题。
+
+**请求可观测性**：`RequestContextMiddleware` 为每个请求注入 request-id，滚动窗口收集延迟与错误指标（最近 80 条 + 汇总），供 `/api/system/metrics` 查询。
+
+**性能追踪**：`@track_performance` 装饰器支持同步 / 异步 / 异步生成器函数，Agent 每次运行的耗时、RAG 命中率、工具调用数自动追加写入 `logs/agent_performance.log`（JSON 行格式，便于事后分析）。
 
 ---
 
@@ -431,6 +460,16 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 
 **设计意图**：让「Agent 想动数据」这个动作结构性绕不过人——即使 LLM 幻觉要删库，权限门控也会拦住并转人工。
 
+#### Agent 表单系统（写操作的人机确认界面）
+
+权限门控解决「能不能做」，表单系统解决「做得对不对」。自然语言写操作（新增/修改/删除商品、员工、门店指标、批量操作）在真正执行前会生成一张**结构化表单预览**：
+
+1. **字段 Schema 驱动**：每类实体预定义字段清单（商品：门店/名称/品类/售价/成本/初始销量，含必填与最小值约束；员工与指标各有自己的 schema）——LLM 只负责把自然语言映射到字段，格式与校验由 schema 决定
+2. **三类操作**：create / update / delete，关键词路由（「添加/新增」→ create，「修改/调整」→ update，「删除/下架/离职」→ delete）；删除类操作强制走二次确认
+3. **预览-确认-提交三段式**：`/forms/preview` 生成表单（表单内容缓存 30 分钟，带 form_id）→ 前端 AgentFormCard 渲染可编辑表格 + 风险标签 → 用户核对后 `/forms/submit` 提交（带 confirm 标志），服务端按 form_id 取回缓存内容校验执行
+4. **批量语义**：「把所有商品下架」会解析为对全量商品的目标标记（`__ALL_PRODUCTS__`），提交前表格里逐行可见，避免误伤
+5. 提交带 user_id 审计——谁在什么时候通过表单改了什么有迹可循
+
 ### 4.6 Skill 插件系统
 
 **定位**：把垂直场景做成即插即用的「小 Agent」，命中触发词后绕过通用管线快速出结果。
@@ -507,6 +546,16 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 
 换更强模型（如 `bge-reranker-v2-m3`）只需改一行配置。
 
+**检索调试与知识上传 API**：
+
+- `POST /api/rag/search`：直接测检索管线（不入缓存），返回每条命中的通道与分数——调检索质量不用跑完整 Agent
+- `POST /api/rag/code-search`：代码索引检索测试
+- `POST /api/rag/upload`：上传文档/代码文件（PDF/DOCX/TXT/MD/代码后缀白名单），自动提取文本、判断类型（代码走 AST 索引，文档走重嵌入），入库 ChromaDB 对应 collection
+- `GET /api/rag/documents` / `DELETE /api/rag/documents/{id}`：知识文档管理与删除（同步清理向量）
+- 租户侧另有独立的 `tenant_knowledge` 上传/列表/删除接口（PDF 用 pypdf 提取、DOCX 解析，按租户 ID 隔离 collection）
+
+以上均为 API 能力（当前前端无上传入口，可用 curl / OpenAPI 文档调用）。
+
 ### 4.8 可观测性：Trace、SSE、成本治理
 
 **Trace 持久化**：
@@ -523,6 +572,26 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 3. reasoning 模型（deepseek-v4-pro）的思考 token 会先消耗 max_tokens 配额：检测到 `finish_reason=length` 且内容为空时自动按 2 倍扩大配额重试（上限 4000），避免静默降级到兜底文案；超时上限同步放宽到 90 秒
 4. 全链路兜底：LLM 超时/失败时每个节点都有规则引擎降级输出，管线永不中断，报告永不空白
 
+**Agent 基准评测**（`python -m app.scripts.benchmark_agent`）：
+
+四维量化 Agent 整体质量，输出 Markdown 报告并落盘 `logs/benchmark.json`：
+
+1. **意图分类准确率**：多组典型问题过 intent_router，统计分类正确率
+2. **工具调用成功率**：各权限层的代表工具真实执行，验证参数校验与返回结构
+3. **RAG 命中率**：SOP 测试问题检索，验证正确文档进入 top 结果
+4. **响应时间**：端到端延迟采样
+
+**评测脚本全家福**（四个，各司其职）：
+
+| 脚本 | 测什么 |
+|---|---|
+| `app/tests/eval_rag_ab.py` | RRF 与 RRF+重排的 A/B 对比（README 数据来源） |
+| `app/tests/eval_rag.py` | 基础召回指标（Recall@K / Precision@K / MRR） |
+| `app/tests/eval_rag_detail.py` | 逐题诊断：每道题正确答案的实际排名 |
+| `app/scripts/benchmark_agent.py` | Agent 四维基准（意图/工具/RAG/时延） |
+
+加上 `@track_performance` 把每次 Agent 运行的耗时与命中率写进 `logs/agent_performance.log`，形成「上线前基准 → 线上运行留痕 → 改动后回归对比」的完整评测闭环。
+
 ### 4.9 ReAct Agent
 
 独立引擎（`/stream-react`），与工作流的区别：
@@ -531,6 +600,12 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 - **ReAct**：LLM 拿到工具清单后自主决定「下一步调什么工具」，循环执行 思考 → 行动 → 观察结果 → 再思考，直到能回答为止；支持多轮对话历史传入
 
 两者共享工具池、权限门控、SSE 流式与 trace 持久化。简单数据问题（「昨天营收多少」）ReAct 一两轮工具调用就能答完，不需要跑 11 个节点。
+
+**实现细节**：
+
+- **多轮对话**：前端把之前的消息组装成 `history: [{role, content}]` 随请求传入，LLM 带着上下文理解「那静安店呢」这类追问
+- **安全上限**：`MAX_ITERATIONS = 12` 防止工具调用死循环；单次工具结果截断 3000 字符防止上下文膨胀
+- **演示兜底**：无 API key 时返回预置的演示回答，页面依旧可演示
 
 ### 4.10 MCP 协议扩展
 
@@ -697,6 +772,15 @@ HITL 暂停时整个状态按「JSON 可序列化原样存、其余转字符串�
 
 治理机制：会话预算熔断（默认 ¥0.50，超限拒绝请求）→ reasoning 截断自动扩容重试（2x，上限 4000）→ 每次调用按 API 实报 token 计费并打日志 → 全部调用点有规则兜底，管线永不中断。
 
+#### LLM 客户端的完整能力面
+
+除上表的同步 `chat` 外，客户端还提供：
+
+- **`chat_with_tools`**：Function Calling 专用入口——传工具清单，返回消息与结构化 tool_calls，ReAct 引擎的多轮循环建立在它之上
+- **`chat_stream` / `chat_stream_sse`**：流式输出（预留能力，当前业务走同步调用 + SSE 事件流组合）
+- **请求级配置覆盖**：`set_request_context(api_key, base_url, model)` 允许前端 Settings 页传入用户自己的 API key、接入地址与模型选择，**按请求生效**（用完即清，不污染其他会话）——项目从「绑死 DeepSeek 服务端配置」变成「每个用户可带自己的模型配置」
+- **模型别名映射**：7 个模型别名（deepseek-chat/v3/r1/reasoner/v4/v4-pro/v4-flash）归一到 3 个实际模型（V4 Pro / V4 Flash / R1），前端下拉框带各模型适用场景说明
+
 ---
 
 ## 5. 数据与演示环境
@@ -711,9 +795,24 @@ HITL 暂停时整个状态按「JSON 可序列化原样存、其余转字符串�
 - 外部因素（天气/节假日/活动）、营销活动与效果、SOP 文档、门店员工、Agent 记忆
 - 静安店经营剧情故意与 AI 诊断联动：问「静安店为什么营收下滑」，AI 能从数据里挖出雨天+配送因素
 
-### 5.2 测试与演示数据隔离
+### 5.2 测试体系与数据隔离
 
 pytest 运行在独立数据库（`test_realkeeper.db`）且禁用 seed——API 测试创建的任何记录都不会污染演示库。这是修过的真实事故：早期测试直接写 demo 库，跑一遍测试就多出 39 家「Test Store」。
+
+**13 个测试文件按模块分层**：
+
+| 层 | 测试文件 | 覆盖 |
+|---|---|---|
+| Agent 节点 | test_graph_nodes | 工作流节点、路由逻辑、RAG 检索 |
+| 权限 | test_privilege | 五级权限门控与越权拦截 |
+| Skill | test_skill_registry / test_skill_routing | 注册发现、匹配、路由集成 |
+| 工具 | test_tools | BI 查询、异常检测、分析类工具 |
+| LLM 客户端 | test_deepseek_client | 降级、预算熔断、费用追踪 |
+| MCP | test_mcp_client / test_mcp_adapter | 内存兜底客户端与工具适配 |
+| 数据清洗 | test_data_cleaning | 导入清洗与字段映射 |
+| API/SSE | test_api_mvp / test_api_async | 业务路由、SSE 流式、审批流转 |
+| 契约 | test_agent_refactor_contracts | 重构后行为契约 |
+| 数据 | test_mock | seed 数据生成与查询 |
 
 ---
 
@@ -743,13 +842,21 @@ backend/
   app/skills/                  # Skill 插件（schema/registry/review_reply/store_health）
   app/mcp/                     # MCP 客户端
   app/services/rag_service.py  # 双通道召回 + RRF + 重排
-  app/services/deepseek_client.py  # LLM 客户端（预算/重试/降级）
+  app/services/deepseek_client.py  # LLM 客户端（预算/重试/降级/流式/工具调用）
+  app/services/agent_forms.py      # Agent 表单（写操作预览/确认/提交）
+  app/services/tenant_knowledge_service.py  # 租户文档解析（PDF/DOCX）
+  app/core/observability.py        # 请求追踪中间件与滚动指标
+  app/core/performance.py          # @track_performance 性能落盘
+  app/core/rate_limit.py           # 滑动窗口限流
+  app/api/agent_import.py          # 智能数据导入（AI 语义映射）
+  app/api/admin.py                 # 演示数据一键重置
   scripts/generate_mock_data.py    # 演示数据生成
+  scripts/benchmark_agent.py       # Agent 四维基准评测
   app/tests/eval_rag_ab.py     # 检索 A/B 评测（可复现 README 数据）
 docs/
   knowledge/                   # 8 份 SOP 经营手册（RAG 语料）
   OPTIMIZATION_LOG.md          # 优化迭代实录（问题→方案→数据→踩坑）
-frontend/src/views/            # 8 个业务页面
+frontend/src/views/            # 11 个视图（8 业务页 + Landing/Login/Register）
 frontend/src/composables/useAgentAnalysis.js  # Agent 交互与 SSE 解析
 ```
 
