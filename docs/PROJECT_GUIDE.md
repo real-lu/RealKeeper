@@ -32,14 +32,14 @@
                                      └──────┬──────┬──────┬────────┘
                                             │      │      │
                                      ┌──────▼┐ ┌───▼───┐ ┌▼─────────┐
-                                     │SQLite │ │ChromaDB│ │Redis(可选)│
+                                     │MySQL  │ │Qdrant  │ │Redis(可选)│
                                      │业务数据│ │向量库  │ │结果缓存   │
                                      └───────┘ └────────┘ └──────────┘
 ```
 
 设计原则：
 
-- **无外部依赖可跑通**：没有 Redis 就用内存缓存，没有 ChromaDB 就用关键词检索，没有 API key 就用规则引擎兜底输出。clone 下来 `uvicorn` 一启动就是完整演示。
+- **无外部依赖可跑通**：没有 Redis 就用内存缓存，没有 Qdrant 就用关键词检索，没有 API key 就用规则引擎兜底输出。docker compose up -d 后 `uvicorn` 一启动就是完整演示。
 - **前后端彻底分离**：前端只认 `/api` 路由和 SSE 事件流，后端可以独立部署。
 - **LLM 可插拔**：所有 LLM 调用集中在 `deepseek_client.py`，换模型只改一个文件。
 
@@ -480,7 +480,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 |---|---|
 | `intent_triggers` | 中文触发词列表，命中即路由进该 Skill |
 | `required_tools` | 声明需要的工具（用于权限预检） |
-| `knowledge_sources` | 专属 ChromaDB collection 名（知识隔离） |
+| `knowledge_sources` | 专属 Qdrant collection 名（知识隔离） |
 | `workflow_config` | LangGraph 子图结构（nodes/edges/entry） |
 | `output_format` | 输出结构描述，前端据此适配渲染 |
 | `build_subgraph` | 可选工厂函数，注册时编译子图 |
@@ -503,7 +503,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 
 | 层 | 内容 | 存储 |
 |---|---|---|
-| 公共 SOP | 8 份内置经营手册（退单治理/雨天外卖/高毛利策略/差评响应/新店开业/节假日营销/低客流恢复/本地活动营销） | `realkeeper_knowledge_v2` collection |
+| 公共 SOP | 8 份内置经营手册（退单治理/雨天外卖/高毛利策略/差评响应/新店开业/节假日营销/低客流恢复/本地活动营销） | `realkeeper_knowledge` collection |
 | 租户文档 | 用户上传的 PDF/DOCX/TXT/MD | `tenant_knowledge_documents` 表 + 独立 collection |
 | 代码库 | tree-sitter AST 解析的函数/类（支持 Python/JS/Java，可选依赖缺失时自动降级关键词） | 独立 collection |
 
@@ -513,7 +513,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 
 ```
 第 1 步 并行双通道召回
-  向量通道：ChromaDB 语义检索（bge-small-zh-v1.5 嵌入），取 top8
+  向量通道：Qdrant 语义检索（bge-large-zh-v1.5 嵌入），取 top8
   关键词通道：分词后全文匹配打分排序，取 top8
   两通道用线程池同时跑，任一通道失败静默返回空列表
 
@@ -550,7 +550,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 
 - `POST /api/rag/search`：直接测检索管线（不入缓存），返回每条命中的通道与分数——调检索质量不用跑完整 Agent
 - `POST /api/rag/code-search`：代码索引检索测试
-- `POST /api/rag/upload`：上传文档/代码文件（PDF/DOCX/TXT/MD/代码后缀白名单），自动提取文本、判断类型（代码走 AST 索引，文档走重嵌入），入库 ChromaDB 对应 collection
+- `POST /api/rag/upload`：上传文档/代码文件（PDF/DOCX/TXT/MD/代码后缀白名单），自动提取文本、判断类型（代码走 AST 索引，文档走重嵌入），入库 Qdrant 对应 collection
 - `GET /api/rag/documents` / `DELETE /api/rag/documents/{id}`：知识文档管理与删除（同步清理向量）
 - 租户侧另有独立的 `tenant_knowledge` 上传/列表/删除接口（PDF 用 pypdf 提取、DOCX 解析，按租户 ID 隔离 collection）
 
@@ -569,7 +569,7 @@ Write 层 ⚠️ create_anomaly_tasks / save_agent_memory / add_product / add_st
 **成本治理**（`deepseek_client.py`）：
 1. 每次调用前检查会话累计费用，超过 `AGENT_BUDGET_YUAN`（默认 ¥0.50）直接拒绝请求，绝不超支
 2. 响应后从 `usage` 提取真实 token 数计费并打印日志——不估算，按 API 实报记账
-3. reasoning 模型（deepseek-v4-pro）的思考 token 会先消耗 max_tokens 配额：检测到 `finish_reason=length` 且内容为空时自动按 2 倍扩大配额重试（上限 4000），避免静默降级到兜底文案；超时上限同步放宽到 90 秒
+3. 默认模型为 DeepSeek Flash。thinking token 会先消耗 max_tokens 配额：检测到 `finish_reason=length` 且内容为空时自动按 2 倍扩大配额重试（上限 4000），避免静默降级到兜底文案；超时上限同步放宽到 90 秒
 4. 全链路兜底：LLM 超时/失败时每个节点都有规则引擎降级输出，管线永不中断，报告永不空白
 
 **Agent 基准评测**（`python -m app.scripts.benchmark_agent`）：
@@ -779,7 +779,7 @@ HITL 暂停时整个状态按「JSON 可序列化原样存、其余转字符串�
 - **`chat_with_tools`**：Function Calling 专用入口——传工具清单，返回消息与结构化 tool_calls，ReAct 引擎的多轮循环建立在它之上
 - **`chat_stream` / `chat_stream_sse`**：流式输出（预留能力，当前业务走同步调用 + SSE 事件流组合）
 - **请求级配置覆盖**：`set_request_context(api_key, base_url, model)` 允许前端 Settings 页传入用户自己的 API key、接入地址与模型选择，**按请求生效**（用完即清，不污染其他会话）——项目从「绑死 DeepSeek 服务端配置」变成「每个用户可带自己的模型配置」
-- **模型别名映射**：7 个模型别名（deepseek-chat/v3/r1/reasoner/v4/v4-pro/v4-flash）归一到 3 个实际模型（V4 Pro / V4 Flash / R1），前端下拉框带各模型适用场景说明
+- **模型别名映射**：deepseek-chat/v3 等别名归一到 DeepSeek Flash，deepseek-v4/v4-pro 归一到 V4 Pro，r1/reasoner 归一到 R1；前端默认选 DeepSeek Flash，下拉框带各模型适用场景说明
 
 ---
 
@@ -823,9 +823,9 @@ pytest 运行在独立数据库（`test_realkeeper.db`）且禁用 seed——API
 | 前端 | Vue3 + Vite + Tailwind CSS + ECharts，中英双语切换 |
 | 后端 | FastAPI + LangGraph + Uvicorn，76 个 API 路由 |
 | Agent | LangGraph 工作流（11 节点）+ ReAct 双引擎 + Skill 插件 + HITL 审批 |
-| RAG | ChromaDB + bge-small-zh 嵌入 + bge-reranker-base 重排 + RRF 融合 |
-| LLM | DeepSeek API（deepseek-chat），预算熔断 + 用量审计 + 多级降级 |
-| 数据 | SQLite（零配置）+ Redis 缓存（可选，内存兜底） |
+| RAG | Qdrant + bge-large-zh-v1.5 嵌入 + bge-reranker-base 重排 + RRF 融合 |
+| LLM | DeepSeek Flash，预算熔断 + 用量审计 + 多级降级 |
+| 数据 | MySQL 8 + Redis 缓存（可选，内存兜底） |
 | 扩展 | MCP 客户端（JSON-RPC over stdio） |
 
 ---

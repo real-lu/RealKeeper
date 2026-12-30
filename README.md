@@ -28,12 +28,12 @@
 │  └────────────┘  └──────────┘  └──────────────────────────┘ │
 │  ┌────────────────────────────────────────────────────────┐  │
 │  │  5-tier Tool Calling (28 tools) + MCP Adapter          │  │
-│  │  RAG (ChromaDB + Keyword) │ Trace & Replay                │  │
+│  │  RAG (Qdrant + Keyword) │ Trace & Replay                │  │
 │  └────────────────────────────────────────────────────────┘  │
 └──────────────────────────┬───────────────────────────────────┘
                            │
 ┌──────────────────────────▼───────────────────────────────────┐
-│   PostgreSQL / SQLite │ ChromaDB │ Redis (optional)          │
+│   MySQL │ Qdrant │ Redis (optional)          │
 │   DeepSeek API        │ MCP Servers (Filesystem, SQLite)     │
 └──────────────────────────────────────────────────────────────┘
 ```
@@ -82,7 +82,7 @@ graph TD
 
 ### Skill 插件体系
 
-统一 Skill Schema（意图触发、工具声明、知识源注册、输出模板），支持热注册与自动发现。每个 Skill 拥有独立的 ChromaDB collection 实现 RAG 隔离。
+统一 Skill Schema（意图触发、工具声明、知识源注册、输出模板），支持热注册与自动发现。每个 Skill 拥有独立的 Qdrant collection 实现 RAG 隔离。
 
 内置示例 Skill：
 
@@ -97,10 +97,10 @@ graph TD
 
 ### RAG 知识检索
 
-- **双通道召回** — ChromaDB 向量检索 + 关键词检索，Redis 缓存（TTL 5 分钟）
+- **双通道召回** — Qdrant 向量检索 + 关键词检索，Redis 缓存（TTL 5 分钟）
 - **RRF 融合 + CrossEncoder 重排** — 并行双通道召回后按 Reciprocal Rank Fusion（`1/(k+rank)` 加权）合并，再经 `bge-reranker-base` CrossEncoder 重排取 Top-K；重排器不可用时静默降级为纯 RRF 排序。20 题评测集实测：Recall@1 从 50% 提升到 90%，Recall@3 从 85% 提升到 100%，MRR 从 0.667 提升到 0.942（CPU 平均延迟增加约 0.8s）
 - **三级知识源** — 公共 SOP（8 份内置文档）、租户私有文档（PDF / DOCX / TXT / MD）、代码库索引（tree-sitter AST）
-- **全降级可用** — ChromaDB 不可用时自动切换关键词检索，无 Redis 使用内存缓存
+- **全降级可用** — Qdrant 不可用时自动切换关键词检索，无 Redis 使用内存缓存
 
 ### Tool Calling 权限体系
 
@@ -126,8 +126,8 @@ graph TD
 ### 工程化
 
 - 令牌桶限流、数据库连接池、JWT 鉴权
-- 全组件支持降级：无 API Key / 无 Redis / 无 ChromaDB / 无 PostgreSQL 均可运行
-- SQLite 零配置启动，内置中文 Demo 回答
+- 全组件支持降级：无 API Key / 无 Redis / 无 Qdrant 均可运行
+- Docker Compose 一键启动 MySQL 和 Qdrant，内置中文 Demo 回答
 
 ![AI Analysis Page](assets/readme/03-ai-analysis-page.png)
 
@@ -138,10 +138,10 @@ graph TD
 | 层 | 技术 |
 |---|---|
 | Agent 框架 | LangGraph, ReAct, Function Calling |
-| RAG | ChromaDB, sentence-transformers, 关键词检索 |
+| RAG | Qdrant, sentence-transformers, 关键词检索 |
 | LLM | DeepSeek API（兼容 OpenAI 格式） |
 | 后端 | Python 3.10+, FastAPI, SSE, SQLAlchemy 2.0 |
-| 数据库 | PostgreSQL（生产）/ SQLite（开发）, Redis（可选） |
+| 数据库 | MySQL 8, Redis（可选） |
 | MCP | 自研轻量 MCP Client（JSON-RPC over stdio） |
 | 前端 | Vue 3, Vite 5, Pinia, ECharts 5, UnoCSS |
 | 部署 | Docker, Docker Compose |
@@ -194,7 +194,7 @@ docker-compose up -d
 
 ### Demo 模式
 
-不配置任何 API Key 也能完整运行：系统内置中文演示回答，SQLite 自动建表，ChromaDB 不可用时降级为关键词检索，数据库自动填充 Mock 数据。
+不配置任何 API Key 也能完整运行：系统内置中文演示回答，SQLite 自动建表，Qdrant 不可用时降级为关键词检索，数据库自动填充 Mock 数据。
 
 ---
 
@@ -284,9 +284,9 @@ RealKeeper is an AI Agent platform for multi-store chain business analytics. It 
 - **MCP Protocol** — lightweight MCP client (JSON-RPC over stdio) supporting Filesystem and SQLite servers. External tools auto-register into the agent pool.
 - **5-tier Tool Calling** — 21 built-in tools + MCP tools across Read → Analyze → Retrieve → Generate → Write tiers. Privilege gating prevents unauthorized calls; write operations auto-escalate to HITL.
 - **Human-in-the-Loop** — pause-persist-resume workflow with SSE push to frontend. Supports approve, reject, and revise decisions.
-- **RAG Retrieval** — parallel dual-channel recall (ChromaDB vector + keyword) → Reciprocal Rank Fusion → CrossEncoder rerank (`bge-reranker-base`, degrades to plain RRF on failure). Evaluated on a 20-question SOP set: Recall@1 50%→90%, Recall@3 85%→100%, MRR 0.667→0.942. Three-tier knowledge sources (8 built-in SOPs, tenant documents, codebase AST), Redis caching with graceful fallback.
+- **RAG Retrieval** — structure-aware recursive token chunking, parallel dual-channel recall (Qdrant vector + keyword) → Reciprocal Rank Fusion → CrossEncoder rerank (`bge-reranker-base`, degrades to plain RRF on failure). Evaluated on a 51-question SOP set: Recall@1 41%→78%, Recall@3 80%→94%, MRR 0.585→0.859. Three-tier knowledge sources (8 built-in SOPs, tenant documents, codebase AST), Redis caching with graceful fallback.
 - **Full Traceability** — per-node execution tracing with trace_id replay, SSE streaming, cost tracking per session.
-- **Zero-config Demo** — runs on SQLite without API key, Redis, or ChromaDB. Demo responses and mock data included.
+- **Zero-config Demo** — runs with Docker Compose without API key or Redis. Demo responses and mock data included.
 
 ### Quick Start
 
@@ -307,9 +307,9 @@ Open http://localhost:3000 and register an account to get started.
 | Layer | Technology |
 |---|---|
 | Agent | LangGraph, ReAct, Function Calling |
-| RAG | ChromaDB, sentence-transformers, keyword retrieval |
+| RAG | Qdrant, sentence-transformers, keyword retrieval |
 | Backend | Python, FastAPI, SSE, SQLAlchemy |
-| Database | PostgreSQL / SQLite, Redis (optional) |
+| Database | MySQL 8, Redis (optional) |
 | MCP | Custom lightweight MCP Client (JSON-RPC over stdio) |
 | Frontend | Vue 3, Vite 5, Pinia, ECharts 5, UnoCSS |
 | Deployment | Docker, Docker Compose |

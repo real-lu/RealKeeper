@@ -21,8 +21,8 @@ RealKeeper 集成了 LangGraph Agent 工作流编排、RAG 知识检索、5 级 
 ### RAG 知识检索
 
 - **三层检索架构**：公开 SOP 文档（8 篇内置 Markdown）、租户私有文档上传（PDF/DOCX/TXT/MD）、代码库索引（tree-sitter AST 切片，支持 Python/JavaScript/Java）。
-- **双通道检索**：ChromaDB 向量相似度 + 关键词 fallback，即使无 Embedding 模型或网络也能正常检索。
-- **自动切片**：公开文档按 900 字符窗口 + 120 字符重叠切分；租户文档可配置。
+- **双通道检索**：Qdrant 向量相似度 + 关键词 fallback，即使无 Embedding 模型或网络也能正常检索。
+- **结构感知递归 token 切分**：SOP 优先整篇保留，租户文档按标题、段落和句子递归切分，所有 chunk 以 448 token 为硬上限；重排输入按 token 预算截断。
 
 ### Tool Calling 工具体系
 
@@ -106,8 +106,8 @@ LangGraph Phase 2 (通过 /stream-resume):
 | 前端 | Vue 3, Vite 6, Pinia, Vue Router, ECharts, UnoCSS, Marked |
 | 后端 | FastAPI (Python), LangGraph, SQLAlchemy 2, Pydantic v2, Alembic |
 | AI / LLM | DeepSeek API（兼容 OpenAI 格式），支持无 Key 演示模式 |
-| RAG | ChromaDB, sentence-transformers, tree-sitter（代码解析） |
-| 数据库 | SQLite（本地/演示），Alembic 迁移 |
+| RAG | Qdrant, sentence-transformers, tree-sitter（代码解析） |
+| 数据库 | MySQL 8（生产/共享演示），SQLite（测试回退），Alembic 迁移 |
 | 认证 | JWT（python-jose + passlib），速率限制 |
 | DevOps | GitHub Actions CI |
 
@@ -131,9 +131,10 @@ cp .env.example .env
 ### 2. 启动后端
 
 ```bash
+docker compose up -d mysql qdrant
 cd backend
 pip install -r requirements.txt
-python -m app.scripts.ingest_knowledge    # 将 SOP 文档索引到 ChromaDB
+python -m app.scripts.ingest_knowledge    # 将 SOP 文档索引到 Qdrant
 uvicorn app.main:app --reload --port 8000
 ```
 
@@ -149,7 +150,7 @@ npm run dev
 
 浏览器打开 `http://localhost:3000`，注册账号后即可体验。
 
-> 升级后如遇数据库字段错误，删除 `backend/aura.db` 让系统重新建表。
+> 如遇数据库连接失败，检查 `.env` 中的 `DATABASE_URL`，确认 MySQL 和 Qdrant 容器已启动。
 
 ## 环境变量
 
@@ -158,8 +159,8 @@ npm run dev
 | `DEEPSEEK_API_KEY` | `your-deepseek-api-key` | LLM API Key，占位符启用演示模式 |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | LLM API 地址 |
 | `OPENAI_API_BASE` | `https://api.deepseek.com` | 备选 API 地址 |
-| `DATABASE_URL` | `sqlite:///./aura.db` | 数据库连接 URL |
-| `CHROMA_DIR` | `./data/chroma` | ChromaDB 持久化目录 |
+| `DATABASE_URL` | `mysql+pymysql://realkeeper:realkeeper123@localhost:3306/realkeeper?charset=utf8mb4` | 数据库连接 URL |
+| `QDRANT_URL` | `http://localhost:6333` | Qdrant 服务地址 |
 | `CODE_EMBEDDING_CACHE_DIR` | `./data/huggingface` | HuggingFace 模型缓存目录 |
 | `JWT_SECRET` | `change-me-in-production` | JWT 签名密钥（非本地环境务必修改） |
 | `ENVIRONMENT` | `local` | 运行环境：`local`、`development`、`test` 或生产环境名 |
@@ -168,7 +169,7 @@ npm run dev
 | `CORS_ORIGINS` | `http://localhost:3000,...` | 允许的前端域名（逗号分隔） |
 | `LLM_TIMEOUT_SECONDS` | `30` | LLM 请求超时时间 |
 | `LLM_MAX_RETRIES` | `2` | 瞬态网络错误最大重试次数 |
-| `AGENT_BUDGET_YUAN` | `0.02` | 单会话 LLM 费用上限 |
+| `AGENT_BUDGET_YUAN` | `0.50` | 单会话 LLM 费用上限 |
 
 ## 项目结构
 
@@ -186,7 +187,7 @@ RealKeeper/
 │   │   ├── services/            # RAG 服务、LLM 客户端、数据清洗、Agent 表单
 │   │   └── tests/               # pytest 测试套件（工具、图节点、权限、API）
 │   ├── alembic/                 # 数据库迁移脚本
-│   ├── data/chroma/             # ChromaDB 向量存储
+│   ├── data/huggingface/        # Embedding 模型缓存；向量数据在 Qdrant
 │   └── requirements.txt
 ├── frontend/
 │   ├── src/
@@ -256,7 +257,7 @@ npm run lint
 
 **Q: 启动时报数据库字段缺失错误？**
 
-删除 `backend/aura.db` 强制重新建表；或系统会在启动时通过 `ensure_demo_schema()` 自动补齐缺失字段。
+系统启动时会通过 `ensure_demo_schema()` 自动补齐缺失字段；如仍有问题，检查 MySQL 连接和 `DATABASE_URL` 后重启后端。
 
 ## 参与贡献
 
