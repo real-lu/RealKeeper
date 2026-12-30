@@ -23,7 +23,9 @@ def system_status(db: Session = Depends(get_db)):
     """Return a compact dependency and data readiness snapshot."""
 
     settings = get_settings()
-    chroma_path = Path(settings.chroma_dir)
+    from app.services.vector_store import collection_count
+
+    rag_collection = "realkeeper_knowledge"
     database_status = "ok"
     schema_ready = True
 
@@ -57,8 +59,9 @@ def system_status(db: Session = Depends(get_db)):
             "database": database_status,
             "schema_ready": schema_ready,
             "next_step": None if schema_ready else "Run python -m app.scripts.generate_mock_data from backend/.",
-            "rag_index_path": str(chroma_path),
-            "rag_index_exists": chroma_path.exists(),
+            "rag_backend": "qdrant",
+            "rag_collection": rag_collection,
+            "rag_vector_count": collection_count(rag_collection),
             "llm_configured": bool(settings.deepseek_api_key and settings.deepseek_api_key != "sk-placeholder"),
             "counts": counts,
         },

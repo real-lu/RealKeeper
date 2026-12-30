@@ -12,11 +12,16 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.models import TenantKnowledgeDocument
-from app.services.rag_service import _chunk_text
+from app.services.chunking import (
+    EMBEDDING_CHUNK_MAX_TOKENS,
+    EMBEDDING_CHUNK_OVERLAP_TOKENS,
+    chunk_markdown,
+    chunk_plain_text,
+)
 
 logger = logging.getLogger(__name__)
 
-COLLECTION_NAME = "realkeeper_tenant_knowledge"
+COLLECTION_NAME = "realkeeper_tenant_knowledge_v3"
 ROOT_DIR = Path(__file__).resolve().parents[3]
 UPLOAD_ROOT = ROOT_DIR / "backend" / "data" / "uploads" / "knowledge"
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
@@ -26,49 +31,20 @@ def _tenant_id_value(tenant_id: int | str) -> str:
     return str(tenant_id).strip()
 
 
-def _where_for_file(tenant_id: int | str, file_name: str) -> dict:
-    return {"$and": [{"tenant_id": _tenant_id_value(tenant_id)}, {"source_file": file_name}]}
-
-
-def _where_for_tenant(tenant_id: int | str) -> dict:
-    return {"tenant_id": _tenant_id_value(tenant_id)}
-
-
-def _embedding_function():
-    from chromadb.utils import embedding_functions
-
-    settings = get_settings()
-    cache_dir = Path(settings.code_embedding_cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return embedding_functions.SentenceTransformerEmbeddingFunction(
-        model_name=settings.code_embedding_model,
-        cache_folder=str(cache_dir),
-    )
-
-
-def _get_collection():
-    import chromadb
-
-    settings = get_settings()
-    client = chromadb.PersistentClient(path=settings.chroma_dir)
-    return client.get_or_create_collection(
-        COLLECTION_NAME,
-        embedding_function=_embedding_function(),
-        metadata={"hnsw:space": "cosine"},
-    )
+def _embedding_model() -> str:
+    return get_settings().code_embedding_model
 
 
 def _delete_vectors_for_file(tenant_id: int | str, file_name: str) -> None:
-    collection = _get_collection()
-    try:
-        collection.delete(where=_where_for_file(tenant_id, file_name))
-    except (ValueError, KeyError) as exc:
-        logger.debug("No tenant vectors to delete tenant_id=%s file=%s: %s", tenant_id, file_name, exc)
-    except Exception as exc:
-        if exc.__class__.__module__.startswith("chromadb"):
-            logger.debug("Ignoring Chroma delete miss tenant_id=%s file=%s: %s", tenant_id, file_name, exc)
-            return
-        raise
+    from app.services.vector_store import delete_by_filters
+
+    tenant_id_val = _tenant_id_value(tenant_id)
+    deleted = delete_by_filters(COLLECTION_NAME, [
+        {"key": "tenant_id", "value": tenant_id_val},
+        {"key": "source_file", "value": file_name},
+    ])
+    if deleted == 0:
+        logger.debug("No tenant vectors to delete tenant_id=%s file=%s", tenant_id, file_name)
 
 
 def _save_upload(file_bytes: bytes, tenant_id: int | str, file_name: str) -> Path:
@@ -119,27 +95,36 @@ def clean_text(text: str) -> str:
     return text.strip()
 
 
-def _build_chunk_ids(doc_id: int, chunks: list[str]) -> list[str]:
+def _build_chunk_ids(doc_id: int, chunks: list[dict]) -> list[str]:
     return [f"tenant-doc-{doc_id}-{idx}" for idx, _ in enumerate(chunks)]
 
 
-def _add_chunks(doc: TenantKnowledgeDocument, chunks: list[str]) -> None:
-    collection = _get_collection()
-    tenant_id = _tenant_id_value(doc.tenant_id)
+def _add_chunks(doc: TenantKnowledgeDocument, chunks: list[dict]) -> None:
+    from app.services.vector_store import upsert_chunks
+
     ids = _build_chunk_ids(doc.id, chunks)
     metadatas = [
         {
             "scope": "tenant",
-            "tenant_id": tenant_id,
+            "tenant_id": _tenant_id_value(doc.tenant_id),
             "doc_id": doc.id,
             "source_file": doc.file_name,
             "chunk_index": idx,
             "file_type": doc.file_type,
+            "chunking": "tenant_structural_recursive_token",
+            "heading_path": chunk.get("heading_path", ""),
+            "token_count": chunk.get("token_count", 0),
         }
-        for idx, _ in enumerate(chunks)
+        for idx, chunk in enumerate(chunks)
     ]
     if ids:
-        collection.add(ids=ids, documents=chunks, metadatas=metadatas)
+        upsert_chunks(
+            COLLECTION_NAME,
+            ids,
+            [chunk["content"] for chunk in chunks],
+            metadatas,
+            _embedding_model(),
+        )
 
 
 def _delete_old_documents(db: Session, tenant_id: int, file_name: str) -> None:
@@ -199,7 +184,23 @@ def ingest_tenant_knowledge_file(
         if not cleaned:
             raise ValueError("No text could be extracted from uploaded file")
 
-        chunks = [chunk for chunk in _chunk_text(cleaned) if chunk.strip()]
+        if suffix == ".md":
+            chunks = chunk_markdown(
+                cleaned,
+                title=doc.file_name,
+                max_tokens=EMBEDDING_CHUNK_MAX_TOKENS,
+                overlap_tokens=EMBEDDING_CHUNK_OVERLAP_TOKENS,
+                model_name=_embedding_model(),
+            )
+        else:
+            chunks = chunk_plain_text(
+                cleaned,
+                heading_path=[doc.file_name],
+                max_tokens=EMBEDDING_CHUNK_MAX_TOKENS,
+                overlap_tokens=EMBEDDING_CHUNK_OVERLAP_TOKENS,
+                model_name=_embedding_model(),
+            )
+        chunks = [chunk for chunk in chunks if chunk.get("content", "").strip()]
         _delete_vectors_for_file(tenant_id, doc.file_name)
         _add_chunks(doc, chunks)
         doc.chunk_count = len(chunks)
@@ -221,23 +222,25 @@ def ingest_tenant_knowledge_file(
 def query_tenant_knowledge(query: str, tenant_id: int | str, top_k: int = 4) -> list[dict]:
     """Query private tenant knowledge with mandatory tenant isolation."""
 
-    collection = _get_collection()
-    result = collection.query(query_texts=[query], n_results=top_k, where=_where_for_tenant(tenant_id))
-    docs = result.get("documents", [[]])[0]
-    metas = result.get("metadatas", [[]])[0]
-    distances = result.get("distances", [[]])[0]
+    from app.services.vector_store import query_by_text
+
+    hits = query_by_text(
+        COLLECTION_NAME, query, top_k, _embedding_model(),
+        must_conditions=[{"key": "tenant_id", "value": _tenant_id_value(tenant_id)}],
+    )
     return [
         {
             "title": meta.get("source_file", "Tenant knowledge"),
-            "snippet": doc[:500],
-            "score": float(1 / (1 + distance)) if distance is not None else 0.0,
+            "snippet": hit["text"],
+            "score": hit["score"],
             "source": meta.get("source_file", ""),
             "category": "tenant_knowledge",
             "tags": "tenant,private",
             "type": "tenant_knowledge",
             "metadata": meta,
         }
-        for doc, meta, distance in zip(docs, metas, distances)
+        for hit in hits
+        for meta in [hit["metadata"]]
     ]
 
 

@@ -100,7 +100,7 @@ async def upload_document(
     db.commit()
     db.refresh(doc)
 
-    # Ingest into the matching ChromaDB collection.
+    # Ingest into the matching Qdrant collection.
     if is_code:
         ingest_result = ingest_code_file(save_path, original_name=file.filename)
     else:
@@ -204,12 +204,8 @@ def search_codebase(payload: CodeSearchRequest):
         logger.exception("Code RAG dependency unavailable for query=%r", query)
         raise HTTPException(status_code=503, detail="Code RAG backend is unavailable") from exc
     except Exception as exc:
-        module_name = exc.__class__.__module__
-        if module_name.startswith("chromadb"):
-            logger.exception("ChromaDB unavailable for code query=%r", query)
-            raise HTTPException(status_code=503, detail="Code RAG backend is unavailable") from exc
         logger.exception("Code RAG search failed for query=%r", query)
-        raise HTTPException(status_code=500, detail="Code RAG search failed") from exc
+        raise HTTPException(status_code=503, detail="Code RAG backend is unavailable") from exc
 
     results = sorted(results, key=lambda item: item.get("score", 0), reverse=True)
     logger.info("Code RAG search query=%r hits=%d", query, len(results))

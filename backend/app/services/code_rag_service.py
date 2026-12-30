@@ -1,4 +1,4 @@
-"""Code RAG service backed by tree-sitter and a separate Chroma collection."""
+"""Code RAG service backed by tree-sitter and a separate Qdrant collection."""
 
 from __future__ import annotations
 
@@ -10,10 +10,16 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import get_settings
+from app.services.chunking import (
+    EMBEDDING_CHUNK_MAX_TOKENS,
+    EMBEDDING_CHUNK_OVERLAP_TOKENS,
+    count_tokens,
+    split_oversized_code_chunk,
+)
 
 logger = logging.getLogger(__name__)
 
-COLLECTION_NAME = "realkeeper_codebase"
+COLLECTION_NAME = "realkeeper_codebase_v3"
 
 LANGUAGE_BY_SUFFIX = {
     ".py": "python",
@@ -220,10 +226,10 @@ def parse_code_chunks(file_path: Path, original_name: str | None = None) -> list
     chunks = _iter_ast_chunks(source, tree.root_node, language_name, file_name)
 
     if chunks:
-        return chunks
+        return _finalize_ast_chunks(chunks, model_name=_embedding_model())
 
     content = source_text.strip()
-    return [{
+    fallback = [{
         "content": f"file: {file_name}\nlanguage: {language_name}\ntype: module\ncode:\n{content}",
         "metadata": {
             "file_name": file_name,
@@ -236,42 +242,38 @@ def parse_code_chunks(file_path: Path, original_name: str | None = None) -> list
             "end_line": max(1, content.count("\n") + 1),
         },
     }]
-
-def _embedding_function():
-    from chromadb.utils import embedding_functions
-
-    settings = get_settings()
-    cache_dir = Path(settings.code_embedding_cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return embedding_functions.SentenceTransformerEmbeddingFunction(
-        model_name=settings.code_embedding_model,
-        cache_folder=str(cache_dir),
-    )
+    return _finalize_ast_chunks(fallback, model_name=_embedding_model())
 
 
-def _get_collection():
-    import chromadb
+def _finalize_ast_chunks(chunks: list[dict], *, model_name: str) -> list[dict]:
+    """Keep complete AST chunks and recursively split only oversized ones."""
 
-    settings = get_settings()
-    client = chromadb.PersistentClient(path=settings.chroma_dir)
-    return client.get_or_create_collection(
-        COLLECTION_NAME,
-        embedding_function=_embedding_function(),
-        metadata={"hnsw:space": "cosine"},
-    )
+    finalized: list[dict] = []
+    for chunk in chunks:
+        for piece in split_oversized_code_chunk(
+            chunk,
+            max_tokens=EMBEDDING_CHUNK_MAX_TOKENS,
+            overlap_tokens=EMBEDDING_CHUNK_OVERLAP_TOKENS,
+            model_name=model_name,
+        ):
+            metadata = dict(piece["metadata"])
+            metadata.setdefault("chunking", "code_ast_recursive_token")
+            metadata.setdefault("is_partial", False)
+            metadata["token_count"] = count_tokens(piece["content"], model_name=model_name)
+            finalized.append({"content": piece["content"], "metadata": metadata})
+    return finalized
 
-def _delete_existing_file_chunks(collection, file_name: str) -> None:
+def _embedding_model() -> str:
+    return get_settings().code_embedding_model
+
+def _delete_existing_file_chunks(file_name: str) -> None:
     """Remove old chunks for the same uploaded filename before overwriting."""
 
-    try:
-        collection.delete(where={"file_name": file_name})
-    except (ValueError, KeyError) as exc:
-        logger.debug("No existing code chunks to delete for file_name=%s: %s", file_name, exc)
-    except Exception as exc:
-        if exc.__class__.__module__.startswith("chromadb"):
-            logger.debug("Ignoring Chroma delete miss for file_name=%s: %s", file_name, exc)
-            return
-        raise
+    from app.services.vector_store import delete_by_filters
+
+    deleted = delete_by_filters(COLLECTION_NAME, [{"key": "file_name", "value": file_name}])
+    if deleted == 0:
+        logger.debug("No existing code chunks to delete for file_name=%s", file_name)
 
 
 def _dedupe_results(results: list[dict]) -> list[dict]:
@@ -300,8 +302,7 @@ def ingest_code_file(file_path: Path, original_name: str | None = None) -> dict:
 
     file_name = original_name or file_path.name
     chunks = parse_code_chunks(file_path, original_name=file_name)
-    collection = _get_collection()
-    _delete_existing_file_chunks(collection, file_name)
+    _delete_existing_file_chunks(file_name)
     source_id = hashlib.sha1(file_name.encode("utf-8")).hexdigest()[:12]
 
     ids = []
@@ -316,12 +317,14 @@ def ingest_code_file(file_path: Path, original_name: str | None = None) -> dict:
         metadatas.append(metadata)
 
     if ids:
-        collection.add(ids=ids, documents=documents, metadatas=metadatas)
+        from app.services.vector_store import upsert_chunks
+
+        upsert_chunks(COLLECTION_NAME, ids, documents, metadatas, _embedding_model())
 
     logger.info("Code RAG ingested file_name=%s chunks=%d collection=%s", file_name, len(chunks), COLLECTION_NAME)
     return {
         "success": True,
-        "backend": "chromadb",
+        "backend": "qdrant",
         "collection": COLLECTION_NAME,
         "file": file_name,
         "chunks": len(chunks),
@@ -331,23 +334,25 @@ def ingest_code_file(file_path: Path, original_name: str | None = None) -> dict:
 def query_codebase(query: str, top_k: int = 6, where: dict | None = None) -> list[dict]:
     """Retrieve AST chunks from the isolated codebase collection."""
 
-    collection = _get_collection()
-    query_kwargs = {"query_texts": [query], "n_results": min(max(top_k * 3, top_k), 50)}
-    if where:
-        query_kwargs["where"] = where
+    from app.services.vector_store import query_by_text
 
-    result = collection.query(**query_kwargs)
-    docs = result.get("documents", [[]])[0]
-    metas = result.get("metadatas", [[]])[0]
-    distances = result.get("distances", [[]])[0]
+    limit = min(max(top_k * 3, top_k), 50)
+    must_conditions = None
+    if where:
+        must_conditions = [
+            {"key": k, "value": v} for k, v in where.items()
+            if isinstance(v, (str, int, float, bool))
+        ]
+
+    hits = query_by_text(COLLECTION_NAME, query, limit, _embedding_model(), must_conditions=must_conditions)
 
     results = [
         {
-            "content": doc,
-            "score": float(1 / (1 + distance)) if distance is not None else 0.0,
-            "metadata": meta,
+            "content": hit["text"],
+            "score": hit["score"],
+            "metadata": hit["metadata"],
         }
-        for doc, meta, distance in zip(docs, metas, distances)
+        for hit in hits
     ]
     sorted_results = sorted(results, key=lambda item: item["score"], reverse=True)
     return _dedupe_results(sorted_results)[:top_k]

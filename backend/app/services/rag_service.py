@@ -1,7 +1,7 @@
 """RAG service for local Markdown SOP knowledge.
 
-The service prefers ChromaDB when available and keeps a simple keyword fallback so the
-open-source demo still works without embeddings or network access.
+Vector recall runs on Qdrant with sentence-transformers embeddings; a simple
+keyword fallback keeps the open-source demo working without Qdrant or network access.
 
 Query results are cached via Redis (with in-memory fallback) with a 5-min TTL
 to reduce redundant vector searches.
@@ -14,30 +14,26 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from app.core.redis_client import redis_client
 from pathlib import Path
-from typing import Iterable
+from app.services.chunking import (
+    RERANK_PAIR_MAX_TOKENS,
+    RERANK_QUERY_MAX_TOKENS,
+    RERANK_SPECIAL_TOKEN_RESERVE,
+    EMBEDDING_CHUNK_MAX_TOKENS,
+    EMBEDDING_CHUNK_OVERLAP_TOKENS,
+    chunk_markdown,
+    count_tokens,
+    truncate_by_tokens,
+)
 from app.core.config import get_settings
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
 KNOWLEDGE_DIR = ROOT_DIR / "docs" / "knowledge"
 
-_COLLECTION_NAME = "realkeeper_knowledge_v2"
+_COLLECTION_NAME = "realkeeper_knowledge"
+EMBEDDING_MODEL = "BAAI/bge-large-zh-v1.5"
 
 _reranker = None
 _reranker_checked = False
-
-
-def _get_ef():
-    try:
-        if not get_settings().rag_vector_enabled:
-            return None
-        import os
-        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
-        from chromadb.utils import embedding_functions
-        return embedding_functions.SentenceTransformerEmbeddingFunction(
-            model_name="BAAI/bge-small-zh-v1.5",
-        )
-    except Exception:
-        return None
 
 
 def _read_markdown_files() -> list[dict]:
@@ -55,22 +51,8 @@ def _read_markdown_files() -> list[dict]:
     return docs
 
 
-def _chunk_text(text: str, chunk_size: int = 900, overlap: int = 120) -> Iterable[str]:
-    normalized = re.sub(r"\n{3,}", "\n\n", text).strip()
-    if len(normalized) <= chunk_size:
-        yield normalized
-        return
-    start = 0
-    while start < len(normalized):
-        end = min(start + chunk_size, len(normalized))
-        yield normalized[start:end]
-        if end == len(normalized):
-            break
-        start = max(0, end - overlap)
-
-
 def ingest_documents() -> dict:
-    """Ingest Markdown knowledge into ChromaDB when available."""
+    """Ingest Markdown SOP knowledge into Qdrant."""
 
     settings = get_settings()
     if not settings.rag_vector_enabled:
@@ -82,9 +64,16 @@ def ingest_documents() -> dict:
     ids = []
 
     for doc in docs:
-        for idx, chunk in enumerate(_chunk_text(doc["content"])):
+        chunks_for_doc = chunk_markdown(
+            doc["content"],
+            title=doc["title"],
+            max_tokens=EMBEDDING_CHUNK_MAX_TOKENS,
+            overlap_tokens=EMBEDDING_CHUNK_OVERLAP_TOKENS,
+            model_name=EMBEDDING_MODEL,
+        )
+        for idx, chunk in enumerate(chunks_for_doc):
             ids.append(f"{Path(doc['source']).stem}-{idx}")
-            chunks.append(chunk)
+            chunks.append(chunk["content"])
             metadatas.append({
                 "title": doc["title"],
                 "source": doc["source"],
@@ -92,29 +81,18 @@ def ingest_documents() -> dict:
                 "tags": doc["tags"],
                 "scope": "public",
                 "tenant_id": "public",
+                "chunking": "sop_structural_recursive_token",
+                "heading_path": chunk.get("heading_path", ""),
+                "token_count": chunk.get("token_count", 0),
             })
 
     try:
-        import chromadb
-        from chromadb.config import Settings as ChromaSettings
-
-        client = chromadb.PersistentClient(
-            path=settings.chroma_dir, settings=ChromaSettings(anonymized_telemetry=False)
-        )
-        collection = client.get_or_create_collection(
-            _COLLECTION_NAME, embedding_function=_get_ef()
-        )
         if ids:
-            existing = collection.get(ids=ids)
-            existing_ids = set(existing.get("ids", []))
-            new_items = [(i, c, m) for i, c, m in zip(ids, chunks, metadatas) if i not in existing_ids]
-            if new_items:
-                collection.add(
-                    ids=[item[0] for item in new_items],
-                    documents=[item[1] for item in new_items],
-                    metadatas=[item[2] for item in new_items],
-                )
-        return {"success": True, "documents": len(docs), "chunks": len(chunks), "backend": "chromadb"}
+            from app.services.vector_store import collection_count, upsert_chunks
+
+            written = upsert_chunks(_COLLECTION_NAME, ids, chunks, metadatas, EMBEDDING_MODEL)
+            return {"success": True, "documents": len(docs), "chunks": written, "backend": "qdrant"}
+        return {"success": True, "documents": len(docs), "chunks": 0, "backend": "qdrant"}
     except Exception as exc:
         return {"success": False, "documents": len(docs), "chunks": len(chunks), "backend": "keyword", "error": str(exc)}
 
@@ -167,38 +145,58 @@ def _get_reranker():
     return _reranker
 
 
-def _vector_query(query: str, top_k: int, collection: str) -> list[dict]:
-    """Vector-channel recall via ChromaDB; raises on failure (caller degrades)."""
+def _build_rerank_pairs(query: str, docs: list[dict]) -> list[list[str]]:
+    """Build query/document pairs under the cross-encoder token budget."""
 
-    import chromadb
-    from chromadb.config import Settings as ChromaSettings
-
-    settings = get_settings()
-    client = chromadb.PersistentClient(
-        path=settings.chroma_dir, settings=ChromaSettings(anonymized_telemetry=False)
+    model_name = get_settings().rag_rerank_model
+    bounded_query = truncate_by_tokens(
+        query,
+        RERANK_QUERY_MAX_TOKENS,
+        model_name=model_name,
     )
-    coll = client.get_or_create_collection(collection, embedding_function=_get_ef())
-    if coll.count() == 0:
+    query_tokens = count_tokens(bounded_query, model_name=model_name)
+    snippet_budget = min(
+        RERANK_PAIR_MAX_TOKENS - query_tokens - RERANK_SPECIAL_TOKEN_RESERVE,
+        RERANK_QUERY_MAX_TOKENS * 4,  # 384 tokens when the full query budget is used.
+    )
+    snippet_budget = max(snippet_budget, 128)
+    return [
+        [
+            bounded_query,
+            truncate_by_tokens(
+                d.get("snippet", "") or d.get("content", "") or "",
+                snippet_budget,
+                model_name=model_name,
+            ),
+        ]
+        for d in docs
+    ]
+
+
+def _vector_query(query: str, top_k: int, collection: str) -> list[dict]:
+    """Vector-channel recall via Qdrant; raises on failure (caller degrades)."""
+
+    from app.services.vector_store import collection_count, query_by_text
+
+    if collection_count(collection) == 0:
         if collection in ("realkeeper_knowledge", _COLLECTION_NAME):
             ingest_documents()
         else:
             return []
-    result = coll.query(query_texts=[query], n_results=top_k)
-    docs = result.get("documents", [[]])[0]
-    metas = result.get("metadatas", [[]])[0]
-    distances = result.get("distances", [[]])[0]
+    hits = query_by_text(collection, query, top_k, EMBEDDING_MODEL)
     return [
         {
             "title": meta.get("title", "Untitled"),
-            "snippet": doc[:500],
-            "score": float(1 / (1 + distance)) if distance is not None else 0.0,
+            "snippet": hit["text"],
+            "score": hit["score"],
             "source": meta.get("source", ""),
             "category": meta.get("category", ""),
             "tags": meta.get("tags", ""),
             "type": meta.get("scope", "public"),
             "metadata": meta,
         }
-        for doc, meta, distance in zip(docs, metas, distances)
+        for hit in hits
+        for meta in [hit["metadata"]]
     ]
 
 
@@ -264,7 +262,7 @@ def _rerank(query: str, docs: list[dict], top_k: int) -> list[dict]:
             d["reranked"] = False
         return docs[:top_k]
     try:
-        pairs = [[query, d.get("snippet", "")[:512]] for d in docs]
+        pairs = _build_rerank_pairs(query, docs)
         scores = reranker.predict(pairs, show_progress_bar=False)
         for d, s in zip(docs, scores):
             d["rerank_score"] = float(s)

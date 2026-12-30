@@ -21,7 +21,7 @@ class SkillSchema:
             cause the agent router to match this skill.
         required_tools: Tool names this skill may call (used for validation
             and privilege pre-check).
-        knowledge_sources: ChromaDB collection names this skill can query.
+        knowledge_sources: Qdrant collection names this skill can query.
             Each skill gets its own collection for RAG isolation.
         workflow_config: Dict describing the LangGraph subgraph:
             {"nodes": [...], "edges": [...], "entry": "node_name"}.
