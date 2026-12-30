@@ -1,7 +1,7 @@
 """DeepSeek 多模型客户端，支持普通聊天、流式输出、推理内容捕获、预算熔断与实时用量统计。
 
 预算控制：
-    每次 API 调用前检查累计费用是否超过 AGENT_BUDGET_YUAN（默认 ¥0.02），
+    每次 API 调用前检查累计费用是否超过 AGENT_BUDGET_YUAN（默认 ¥0.50），
     超限时抛出 BudgetExceededError，绝不发起请求。
 
 实时用量：
@@ -36,8 +36,8 @@ logger = logging.getLogger(__name__)
 # Pricing & budget
 # ---------------------------------------------------------------------------
 
-INPUT_PRICE_PER_1M  = 1.02   # ¥ per 1 000 000 prompt tokens
-OUTPUT_PRICE_PER_1M = 2.04   # ¥ per 1 000 000 completion tokens
+INPUT_PRICE_PER_1M  = 1.0    # DeepSeek Flash 闲时输入，每百万 tokens
+OUTPUT_PRICE_PER_1M = 4.0    # DeepSeek Flash 闲时输出，每百万 tokens
 
 _DEFAULT_BUDGET = float(os.getenv("AGENT_BUDGET_YUAN", "0.50"))
 
@@ -129,17 +129,19 @@ def reset_cost() -> None:
 
 MODEL_MAP = {
     "deepseek-v3":       "deepseek-chat",
-    "deepseek-chat":     "deepseek-v4-pro",
+    "deepseek-chat":     "deepseek-flash",
     "deepseek-r1":       "deepseek-reasoner",
     "deepseek-reasoner": "deepseek-reasoner",
     "deepseek-v4":       "deepseek-v4-pro",
     "deepseek-v4-pro":   "deepseek-v4-pro",
-    "deepseek-v4-flash": "deepseek-v4-flash",
+    "deepseek-flash":    "deepseek-flash",
+    "deepseek-v4-flash": "deepseek-flash",
+    "deepseek-v4-flash-vision-exp": "deepseek-flash",
 }
 
 MODEL_LABELS = {
+    "deepseek-flash":    "DeepSeek Flash",
     "deepseek-v4-pro":   "DeepSeek-V4 Pro",
-    "deepseek-v4-flash": "DeepSeek-V4 Flash",
     "deepseek-chat":     "DeepSeek-V3 (Legacy)",
     "deepseek-reasoner": "DeepSeek-R1",
     "deepseek-v3":       "DeepSeek-V3 (Legacy)",
@@ -148,8 +150,14 @@ MODEL_LABELS = {
 }
 
 
-def resolve_model(model: str) -> str:
-    return MODEL_MAP.get(model, "deepseek-v4-pro")
+DEFAULT_MODEL = "deepseek-flash"
+
+
+def resolve_model(model: str | None = None) -> str:
+    selected = model or _request_model
+    if not selected:
+        return DEFAULT_MODEL
+    return MODEL_MAP.get(selected, selected)
 
 
 def get_model_label(model: str) -> str:
@@ -224,7 +232,7 @@ def chat(
     system: str,
     user: str,
     fallback: str,
-    model: str = "deepseek-chat",
+    model: str | None = None,
     temperature: float = 0.3,
     max_tokens: int = 800,
     api_key: str | None = None,
@@ -291,7 +299,7 @@ def chat_with_tools(
     messages: list[dict],
     tools: list[dict] | None = None,
     tool_choice: str = "auto",
-    model: str = "deepseek-chat",
+    model: str | None = None,
     temperature: float = 0.3,
     max_tokens: int = 1200,
     api_key: str | None = None,
@@ -365,7 +373,7 @@ def chat_with_tools(
 async def chat_stream(
     system: str,
     user: str,
-    model: str = "deepseek-chat",
+    model: str | None = None,
     temperature: float = 0.3,
     max_tokens: int = 800,
     api_key: str | None = None,
@@ -466,7 +474,7 @@ async def chat_stream(
 async def chat_stream_sse(
     system: str,
     user: str,
-    model: str = "deepseek-chat",
+    model: str | None = None,
     temperature: float = 0.3,
     max_tokens: int = 800,
     api_key: str | None = None,

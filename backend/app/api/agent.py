@@ -5,9 +5,11 @@ import json
 from typing import Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, Query, Body, Depends
+from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 from sqlalchemy.orm import Session
 from app.core.deps import get_current_user
+from app.core.redis_client import redis_client
 from app.core.response import api_response
 from app.database import get_db
 from app.models.models import AgentApproval, AgentTrace, MarketingCampaign, User
@@ -229,12 +231,32 @@ def approve_proposal(
     approval = db.query(AgentApproval).filter(AgentApproval.id == approval_id).first()
     if not approval:
         return api_response(code=-1, message="Approval not found")
-    if approval.status != "pending":
-        return api_response(code=-1, message="Already reviewed")
 
-    approval.status = {"approve": "approved", "reject": "rejected", "revise": "revise"}[action]
-    approval.reviewer_comment = comment
-    approval.reviewed_at = datetime.datetime.now()
+    # 幂等防护：已处理的审批单重复提交返回 409
+    if approval.status != "pending":
+        return JSONResponse(status_code=409, content=api_response(
+            code=409, message=f"Approval already {approval.status}", data={"approval_id": approval_id}))
+
+    # Redis 锁保护「审批 + 活动创建」复合写路径（SET NX，60s 自动过期防死锁）
+    lock_key = f"lock:approval:{approval_id}"
+    if not redis_client.acquire_lock(lock_key, ttl=60):
+        return JSONResponse(status_code=409, content=api_response(
+            code=409, message="Approval is being processed, please retry later"))
+
+    # DB 条件原子更新兜底并发（status='pending' 条件保证即使锁失效也只成功一次）
+    updated = db.query(AgentApproval).filter(
+        AgentApproval.id == approval_id, AgentApproval.status == "pending"
+    ).update({
+        "status": {"approve": "approved", "reject": "rejected", "revise": "revise"}[action],
+        "reviewer_comment": comment,
+        "reviewed_at": datetime.datetime.now(),
+    }, synchronize_session=False)
+
+    approval = db.query(AgentApproval).filter(AgentApproval.id == approval_id).first()
+    redis_client.release_lock(lock_key)
+    if updated == 0:
+        return JSONResponse(status_code=409, content=api_response(
+            code=409, message="Approval already reviewed", data={"approval_id": approval_id}))
     trace = db.query(AgentTrace).filter(AgentTrace.trace_id == approval.trace_id).first()
     campaign_id = None
     if action == "approve":

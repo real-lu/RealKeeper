@@ -63,6 +63,16 @@ class _MemoryStore:
             self._store[key] = (now + ttl, str(count))
             return count
 
+    def acquire_lock(self, key: str, ttl: int = 60) -> bool:
+        """SET NX semantics for the in-memory store."""
+        if self.exists(key):
+            return False
+        self.set(key, "1", ttl=ttl)
+        return True
+
+    def release_lock(self, key: str) -> None:
+        self.delete(key)
+
     def exists(self, key: str) -> bool:
         return self.get(key) is not None
 
@@ -114,6 +124,25 @@ class RedisClient:
             except Exception:
                 pass
         return self._memory.get(key)
+
+    def acquire_lock(self, key: str, ttl: int = 60) -> bool:
+        """SET NX PX distributed lock — True if acquired, False if held elsewhere."""
+        self._ensure()
+        if self._available and self._redis:
+            try:
+                return bool(self._redis.set(key, "1", nx=True, ex=ttl))
+            except Exception:
+                pass
+        return self._memory.acquire_lock(key, ttl=ttl)
+
+    def release_lock(self, key: str) -> None:
+        self._ensure()
+        if self._available and self._redis:
+            try:
+                self._redis.delete(key)
+            except Exception:
+                pass
+        self._memory.release_lock(key)
 
     def set(self, key: str, value: str, ttl: int = 300) -> None:
         self._ensure()

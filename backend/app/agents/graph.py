@@ -278,7 +278,7 @@ def _format_sop_results(results: list[dict]) -> str:
 def rag_strategist_node(state: AgentState) -> dict:
     """Node 3: Retrieve SOP/code context and generate grounded guidance.
 
-    When a Skill is active, its knowledge_sources declare which ChromaDB
+    When a Skill is active, its knowledge_sources declare which Qdrant
     collections to query — each Skill gets isolated RAG access.
     """
 
@@ -1039,6 +1039,14 @@ async def resume_agent_stream(trace_id: str):
         if not approval or approval.status != "approved":
             yield _sse({"type": "end", "trace_id": trace_id, "node": "end",
                           "done": True, "content": "策略未被批准，流程终止"})
+            return
+
+        # 幂等：报告已生成过的 trace 直接回放最终答案，不重跑 Phase 2
+        trace_row = db.query(AgentTrace).filter(AgentTrace.trace_id == trace_id).first()
+        if trace_row and trace_row.status == "completed" and trace_row.final_answer:
+            yield _sse({"type": "final_answer", "trace_id": trace_id, "node": "report_generator",
+                          "title": "报告已生成", "content": trace_row.final_answer, "done": True})
+            yield _sse({"type": "end", "trace_id": trace_id, "node": "end", "done": True, "content": ""})
             return
     finally:
         db.close()

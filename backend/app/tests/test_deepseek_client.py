@@ -29,6 +29,7 @@ from app.services.deepseek_client import (
     _check_budget,
     _record_real_usage,
     BudgetExceededError,
+    resolve_model,
 )
 
 
@@ -193,20 +194,29 @@ def test_budget_under_limit_passes():
         reset_cost()
 
 
+def test_default_and_legacy_flash_models_resolve_to_deepseek_flash():
+    """未指定模型和旧 Flash 名称都应解析为 deepseek-flash"""
+    assert resolve_model() == "deepseek-flash"
+    assert resolve_model(None) == "deepseek-flash"
+    assert resolve_model("deepseek-chat") == "deepseek-flash"
+    assert resolve_model("deepseek-v4-flash") == "deepseek-flash"
+    assert resolve_model("deepseek-v4-pro") == "deepseek-v4-pro"
+
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # 6. 费用计算
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_cost_calculation_is_accurate():
-    """验证费用 = prompt * 1.02/1M + completion * 2.04/1M"""
+    """验证费用 = prompt * 1.00/1M + completion * 4.00/1M"""
     reset_cost()
     _record_real_usage(prompt=100_000, completion=50_000)
 
     cost = get_current_cost()
 
-    expected_prompt_cost = (100_000 / 1_000_000) * 1.02   # 0.102
-    expected_compl_cost  = (50_000  / 1_000_000) * 2.04   # 0.102
+    expected_prompt_cost = (100_000 / 1_000_000) * 1.0    # 0.1
+    expected_compl_cost  = (50_000  / 1_000_000) * 4.0    # 0.2
     expected_total       = round(expected_prompt_cost + expected_compl_cost, 8)
 
     assert cost["prompt_tokens"] == 100_000

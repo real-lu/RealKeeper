@@ -214,6 +214,44 @@ def test_approval_approve_creates_campaign_draft_and_updates_trace():
     assert "approval_update" in str(trace_response.json()["data"]["steps"])
 
 
+def test_approval_duplicate_submit_returns_409():
+    headers = auth_headers()
+    from app.database import SessionLocal
+
+    import uuid
+    uid = uuid.uuid4().hex[:12]
+    db = SessionLocal()
+    try:
+        approval = AgentApproval(
+            session_id=f"session-test-{uid}",
+            trace_id=f"trace-dup-{uid}",
+            node_name="human_approval",
+            proposal="测试重复提交拦截",
+            estimated_cost=500,
+            status="pending",
+        )
+        db.add(approval)
+        db.commit()
+        approval_id = approval.id
+    finally:
+        db.close()
+
+    first = client.post(
+        "/api/agent/approve",
+        headers=headers,
+        json={"approval_id": approval_id, "action": "approve", "comment": ""},
+    )
+    assert first.status_code == 200
+
+    # 同一审批单重复提交 → 409，不再重复创建活动草稿
+    duplicate = client.post(
+        "/api/agent/approve",
+        headers=headers,
+        json={"approval_id": approval_id, "action": "approve", "comment": ""},
+    )
+    assert duplicate.status_code == 409
+
+
 def test_agent_form_product_create_validation_and_submit():
     headers = auth_headers()
     store_id = ensure_store()
