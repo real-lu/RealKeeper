@@ -8,17 +8,17 @@ class Settings(BaseSettings):
     """Environment-driven settings with local demo defaults."""
 
     app_name: str = "RealKeeper"
-    app_description: str = "Open-source AI Business Intelligence Agent Platform"
+    app_description: str = "Open-source multi-store AI business intelligence agent platform"
     api_prefix: str = "/api"
 
     deepseek_api_key: str = "sk-placeholder"
     deepseek_base_url: str = "https://api.deepseek.com"
     openai_api_base: str = "https://api.deepseek.com"
 
-    database_url: str = "sqlite:///./realkeeper.db"
+    database_url: str = "mysql+pymysql://realkeeper:realkeeper123@localhost:3306/realkeeper?charset=utf8mb4"
     redis_url: str = ""  # e.g. "redis://localhost:6379/0" — empty disables Redis (falls back to in-memory)
-    chroma_dir: str = "./data/chroma"
-    # Disable vector RAG (e.g. in tests/CI) to keep torch/chromadb out of the process
+    qdrant_url: str = "http://localhost:6333"
+    # Disable vector RAG (e.g. in tests/CI) to keep torch and the vector client out of the process
     rag_vector_enabled: bool = True
     # Cross-encoder rerank on top of RRF-fused dual-channel recall.
     # Disabled automatically in tests/CI (see conftest) to keep torch out of the process.
